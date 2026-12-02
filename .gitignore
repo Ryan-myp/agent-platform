@@ -1,5 +1,7 @@
 .idea/
 .venv/
+# 唇形同步的独立环境：torch 体积大且会约束 numpy/opencv 版本，不进主依赖树
+.venv-lipsync/
 __pycache__/
 *.py[cod]
 .pytest_cache/
