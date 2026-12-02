@@ -2072,6 +2072,184 @@ class AixinghuoGrokVideoProvider:
         raise MediaProviderError(f"{action}失败{detail}")
 
 
+class OmniHumanVideoProvider:
+    """OmniHuman 类数字人出镜适配器：「人像 + 音频 → 说话视频」。
+
+    端点形状对齐通用异步任务接口（hiapi.ai / apimodels 等 OmniHuman 聚合端点）：
+    - 提交：POST {base_url}/tasks  body: {model, input:{image_url, audio_url, prompt}} -> {id|task_id}
+    - 轮询：GET  {base_url}/tasks/{id}  -> {status, output|video_url|url}
+
+    与文生视频不同，这里画面主体是固定人像，驱动信号是配音音频，因此必须同时具备
+    ``image_url`` 与 ``audio_url``；缺失任一项都显式报错，绝不退化成凭空文生视频。
+    """
+
+    COMPLETED = frozenset({"completed", "complete", "succeeded", "success", "done", "finished"})
+    FAILED = frozenset({"failed", "failure", "error", "cancelled", "canceled", "expired"})
+    QUEUED = frozenset({"queued", "pending", "created", "waiting", "submitted"})
+
+    def __init__(
+        self,
+        profile: ModelProfile,
+        api_key: str,
+        assets: AssetStore | None = None,
+        *,
+        client: httpx.Client | None = None,
+        sleep=time.sleep,
+    ):
+        self.profile = profile
+        self.api_key = api_key
+        self.assets = assets
+        self.client = client or httpx.Client(timeout=httpx.Timeout(60.0, connect=15.0))
+        self.sleep = sleep
+
+    @property
+    def ready(self) -> bool:
+        return bool(self.api_key)
+
+    def _base(self) -> str:
+        return self.profile.base_url.rstrip("/")
+
+    def _headers(self) -> dict[str, str]:
+        return {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
+
+    def _submit_body(self, project: dict[str, Any]) -> dict[str, Any]:
+        image_url = str(project.get("portrait_url") or project.get("image_url") or "").strip()
+        audio_url = str(project.get("audio_url") or project.get("narration_audio_url") or "").strip()
+        if not image_url:
+            raise MediaProviderError(
+                "数字人出镜缺少人像图片。请先上传操盘人正脸照或确认关键帧后再生成。"
+            )
+        if not audio_url:
+            raise MediaProviderError(
+                "数字人出镜缺少配音音频。请先生成该段克隆音色旁白后再生成出镜片段。"
+            )
+        prompt = str(project.get("motion_prompt") or project.get("video_prompt") or "").strip()
+        if not prompt:
+            prompt = "自然讲解表情，轻微点头，偶尔用手势强调，镜头缓慢推近"
+        return {
+            "model": self.profile.model_id,
+            "input": {
+                "image_url": image_url,
+                "audio_url": audio_url,
+                "prompt": prompt,
+            },
+        }
+
+    def submit_video(self, *, project: dict[str, Any]) -> dict[str, str]:
+        if not self.api_key:
+            raise MediaProviderError("数字人出镜模型缺少 API Key，请在模型配置中填写。")
+        body = self._submit_body(project)
+        try:
+            created = self.client.post(f"{self._base()}/tasks", headers=self._headers(), json=body)
+        except httpx.HTTPError as exc:
+            raise VideoSubmissionUncertainError(
+                "数字人任务提交请求异常，供应商是否已受理未知。请先核对供应商任务，再决定是否重试。"
+            ) from exc
+        if created.status_code >= 400:
+            raise MediaProviderError(
+                f"数字人任务提交失败（HTTP {created.status_code}）：{_error_message(created)}"
+            )
+        try:
+            payload = created.json()
+        except ValueError as exc:
+            raise VideoSubmissionUncertainError(
+                "数字人任务已响应，但返回内容无法识别，任务是否已受理未知。"
+            ) from exc
+        task_id = str(
+            (payload or {}).get("id") or (payload or {}).get("task_id") or ""
+        ).strip()
+        if not task_id:
+            raise VideoSubmissionUncertainError(
+                "数字人响应中没有任务 id，任务是否已受理未知。"
+            )
+        return {"provider_task_id": task_id, "task_id": task_id}
+
+    def poll_video(self, *, provider_task_id: str) -> dict[str, Any]:
+        if not self.api_key:
+            raise MediaProviderError("数字人出镜模型缺少 API Key，请在模型配置中填写。")
+        try:
+            response = self.client.get(
+                f"{self._base()}/tasks/{provider_task_id}", headers=self._headers()
+            )
+        except httpx.HTTPError as exc:
+            raise MediaProviderError("查询数字人任务暂时失败。") from exc
+        if response.status_code >= 400:
+            raise MediaProviderError(
+                f"查询数字人任务失败（HTTP {response.status_code}）：{_error_message(response)}"
+            )
+        try:
+            payload = response.json()
+        except ValueError as exc:
+            raise MediaProviderError("数字人任务状态响应无法识别。") from exc
+        raw_status = str((payload or {}).get("status") or "processing")
+        status = raw_status.lower()
+        if status in self.COMPLETED:
+            url = _omni_output_url(payload)
+            if not url:
+                raise VideoLocalizationError(
+                    "数字人任务已完成，但响应中没有成片 URL；本地未重新提交，请稍后核对供应商任务。",
+                    provider_task_id=provider_task_id,
+                    provider_status=raw_status,
+                )
+            return {"status": "completed", "provider_status": raw_status, "asset_url": url}
+        if status in self.FAILED:
+            return {
+                "status": "failed",
+                "provider_status": raw_status,
+                "error": _omni_error(payload) or "未知错误",
+            }
+        if status in self.QUEUED:
+            return {"status": "queued", "provider_status": raw_status}
+        return {"status": "processing", "provider_status": raw_status}
+
+    def generate_video(self, *, project: dict[str, Any]) -> dict[str, Any]:
+        task = self.submit_video(project=project)
+        timeout = int(self.profile.params.get("timeout_seconds", 300))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            status = _poll_video_after_submission(self, task["provider_task_id"])
+            if status["status"] == "completed":
+                return {
+                    "asset_url": status["asset_url"],
+                    "summary": "数字人出镜视频生成完成",
+                    "task_id": task["task_id"],
+                }
+            if status["status"] == "failed":
+                raise MediaProviderError(f"数字人视频生成失败：{status.get('error') or '未知错误'}")
+            self.sleep(5)
+        raise MediaProviderError("数字人视频生成超时，请稍后核对供应商任务状态。")
+
+
+def _omni_output_url(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("video_url", "url", "output_url"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            return value
+    output = payload.get("output")
+    if isinstance(output, str) and output:
+        return output
+    if isinstance(output, dict):
+        for key in ("video_url", "url"):
+            value = output.get(key)
+            if isinstance(value, str) and value:
+                return value
+    return ""
+
+
+def _omni_error(payload: Any) -> str:
+    if not isinstance(payload, dict):
+        return ""
+    for key in ("error", "message", "msg", "detail"):
+        value = payload.get(key)
+        if value:
+            if isinstance(value, dict):
+                return str(value.get("message") or value.get("code") or "")[:500]
+            return str(value)[:500]
+    return ""
+
+
 def create_video_provider(
     profile: ModelProfile,
     api_key: str = "",
@@ -2079,6 +2257,8 @@ def create_video_provider(
 ) -> VideoProvider:
     if profile.adapter == "agnes_video":
         return AgnesVideoProvider(profile, api_key)
+    if profile.adapter == "omnihuman_video":
+        return OmniHumanVideoProvider(profile, api_key, assets)
     if profile.adapter == "dashscope_async_video":
         return DashScopeVideoProvider(profile, api_key, assets)
     if profile.adapter == "dashscope_style_transform":

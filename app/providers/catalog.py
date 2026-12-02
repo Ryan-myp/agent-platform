@@ -12,7 +12,7 @@ VIDEO_TRANSFORM_ADAPTERS = frozenset({"dashscope_style_transform"})
 SUPPORTED_ADAPTERS = {
     "text": frozenset({"openai_compatible", "anthropic"}),
     "image": frozenset({"agnes_image", "openai_images", "dashscope_image"}),
-    "video": frozenset({"agnes_video", "dashscope_async_video", "dashscope_style_transform", "aixinghuo_grok_video"} | LOCAL_VIDEO_ADAPTERS),
+    "video": frozenset({"agnes_video", "dashscope_async_video", "dashscope_style_transform", "aixinghuo_grok_video", "omnihuman_video"} | LOCAL_VIDEO_ADAPTERS),
     "audio": frozenset({"openai_audio"}),
 }
 _PRIVATE_PARAM_KEYS = frozenset({"api_key", "apikey", "authorization", "access_token", "refresh_token", "secret"})

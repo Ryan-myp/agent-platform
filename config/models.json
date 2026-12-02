@@ -234,6 +234,19 @@
         "timeout_seconds": 900,
         "poll_interval_seconds": 6
       }
+    },
+    {
+      "id": "omnihuman-video",
+      "name": "OmniHuman 2.0（数字人出镜）",
+      "modality": "video",
+      "adapter": "omnihuman_video",
+      "model_id": "omnihuman-2.0",
+      "base_url": "https://api.hiapi.ai/v1",
+      "api_key_env": "OMNIHUMAN_API_KEY",
+      "params": {
+        "timeout_seconds": 300,
+        "poll_interval_seconds": 10
+      }
     }
   ]
 }
