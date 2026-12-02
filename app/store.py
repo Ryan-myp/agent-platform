@@ -6,7 +6,11 @@ import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Callable, Iterator
+
+
+SCHEMA_VERSION = 2
+_MEDIA_REFERENCE = re.compile(r"(?:^|/)media/([^/?#]+)")
 
 
 class VideoJobConflict(RuntimeError):
@@ -31,6 +35,10 @@ class ProjectStore:
     def _connect(self) -> sqlite3.Connection:
         connection = sqlite3.connect(str(self.database_path), timeout=10)
         connection.row_factory = sqlite3.Row
+        # 后台视频任务线程与请求线程会并发读写：WAL + 等待重试避免 database is locked
+        connection.execute("PRAGMA journal_mode=WAL")
+        connection.execute("PRAGMA synchronous=NORMAL")
+        connection.execute("PRAGMA busy_timeout=10000")
         return connection
 
     @contextmanager
@@ -57,6 +65,14 @@ class ProjectStore:
             )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS series (
+                    id TEXT PRIMARY KEY,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL,
+                    payload TEXT NOT NULL
+                )"""
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS brand_kits (
                     id TEXT PRIMARY KEY,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -158,6 +174,10 @@ class ProjectStore:
                 "CREATE INDEX IF NOT EXISTS idx_usage_events_project_created ON usage_events(project_id, created_at DESC)"
             )
             connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_usage_events_operation_latest "
+                "ON usage_events(modality, operation, created_at DESC)"
+            )
+            connection.execute(
                 """CREATE TABLE IF NOT EXISTS project_reviews (
                     id TEXT PRIMARY KEY,
                     project_id TEXT NOT NULL,
@@ -169,6 +189,103 @@ class ProjectStore:
                 "CREATE INDEX IF NOT EXISTS idx_project_reviews_project_created "
                 "ON project_reviews(project_id, created_at DESC, id DESC)"
             )
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
+            )
+            row = connection.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+            if row is None:
+                connection.execute(
+                    "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?)",
+                    (str(SCHEMA_VERSION),),
+                )
+            else:
+                try:
+                    current_version = int(row["value"])
+                except (TypeError, ValueError):
+                    current_version = 0
+                if current_version < SCHEMA_VERSION:
+                    connection.execute(
+                        "UPDATE schema_meta SET value = ? WHERE key = 'schema_version'",
+                        (str(SCHEMA_VERSION),),
+                    )
+
+    def schema_version(self) -> int:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT value FROM schema_meta WHERE key = 'schema_version'"
+            ).fetchone()
+        try:
+            return int(row["value"]) if row else 0
+        except (TypeError, ValueError):
+            return 0
+
+    def integrity_check(self) -> dict[str, Any]:
+        """Run SQLite's quick integrity check; used by diagnostics and backups."""
+        with self._connection() as connection:
+            row = connection.execute("PRAGMA quick_check").fetchone()
+        detail = str(row[0]) if row else "unknown"
+        return {"ok": detail == "ok", "detail": detail}
+
+    @staticmethod
+    def _media_references_from_connection(connection: sqlite3.Connection) -> set[str]:
+        names: set[str] = set()
+
+        def collect(value: Any) -> None:
+            if isinstance(value, dict):
+                for item in value.values():
+                    collect(item)
+            elif isinstance(value, list):
+                for item in value:
+                    collect(item)
+            elif isinstance(value, str):
+                names.update(match.group(1) for match in _MEDIA_REFERENCE.finditer(value))
+
+        tables = [
+            row["name"]
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            )
+        ]
+        for table in tables:
+            columns = {
+                row["name"]
+                for row in connection.execute(f"PRAGMA table_info({table})")
+            }
+            if "payload" not in columns:
+                continue
+            for row in connection.execute(f"SELECT payload FROM {table}"):
+                text = row["payload"] or ""
+                try:
+                    payload = json.loads(text)
+                except (TypeError, ValueError):
+                    names.update(match.group(1) for match in _MEDIA_REFERENCE.finditer(text))
+                    continue
+                collect(payload)
+                if isinstance(payload, dict):
+                    storage_key = payload.get("storage_key")
+                    if isinstance(storage_key, str):
+                        names.add(storage_key)
+        return {
+            name for name in names
+            if name and "/" not in name and "\\" not in name and "?" not in name and "#" not in name
+        }
+
+    def list_media_references(self) -> set[str]:
+        """Every media filename still referenced by any stored JSON payload."""
+        with self._connection() as connection:
+            return self._media_references_from_connection(connection)
+
+    def delete_media_file_if_unreferenced(self, filename: str, delete_file: Callable[[], bool]) -> bool:
+        """Hold a SQLite writer lock while rechecking references and unlinking one media file."""
+        if not filename or Path(filename).name != filename or "\\" in filename:
+            return False
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if filename in self._media_references_from_connection(connection):
+                return False
+            return bool(delete_file())
 
     @staticmethod
     def _save_project_record(connection: sqlite3.Connection, project: dict[str, Any]) -> None:
@@ -327,6 +444,50 @@ class ProjectStore:
     def list_series(self) -> list[dict[str, Any]]:
         with self._connection() as connection:
             rows = connection.execute("SELECT payload FROM series ORDER BY updated_at DESC, id").fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def save_brand_kit(self, brand_kit: dict[str, Any]) -> dict[str, Any]:
+        with self._connection() as connection:
+            connection.execute(
+                """INSERT INTO brand_kits (id, created_at, updated_at, payload)
+                   VALUES (?, ?, ?, ?)
+                   ON CONFLICT(id) DO UPDATE SET
+                     updated_at = excluded.updated_at, payload = excluded.payload""",
+                (
+                    brand_kit["id"], brand_kit["created_at"], brand_kit["updated_at"],
+                    json.dumps(brand_kit, ensure_ascii=False),
+                ),
+            )
+        return brand_kit
+
+    def save_brand_kit_if_updated_at(
+        self, brand_kit: dict[str, Any], expected_updated_at: str
+    ) -> bool:
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE brand_kits SET updated_at = ?, payload = ?
+                   WHERE id = ? AND updated_at = ?""",
+                (
+                    brand_kit["updated_at"],
+                    json.dumps(brand_kit, ensure_ascii=False),
+                    brand_kit["id"],
+                    expected_updated_at,
+                ),
+            )
+        return cursor.rowcount == 1
+
+    def get_brand_kit(self, brand_kit_id: str) -> dict[str, Any] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                "SELECT payload FROM brand_kits WHERE id = ?", (brand_kit_id,)
+            ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
+    def list_brand_kits(self) -> list[dict[str, Any]]:
+        with self._connection() as connection:
+            rows = connection.execute(
+                "SELECT payload FROM brand_kits ORDER BY updated_at DESC, id"
+            ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
     def save_novel(self, novel: dict[str, Any]) -> dict[str, Any]:
@@ -599,8 +760,55 @@ class ProjectStore:
             ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def list_summaries(self, fields: tuple[str, ...]) -> list[dict[str, Any]]:
+        """Project list for read-only surface that needs only a few identity fields.
+
+        Uses SQLite's json1 to project fields directly from the payload column,
+        avoiding a full JSON parse of scripts, storyboards and media metadata.
+        ``fields`` must be a trusted tuple of plain JSON keys (never user input).
+        """
+        if not fields or any(not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", key) for key in fields):
+            raise ValueError("summary fields must be simple identifiers")
+        projections = ", ".join(f"json_extract(payload, '$.{key}') AS {key}" for key in fields)
+        with self._connection() as connection:
+            rows = connection.execute(
+                f"SELECT {projections} FROM projects ORDER BY updated_at DESC"
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def delete_project(self, project_id: str) -> None:
+        """删除项目及其聊天、任务、审阅记录；用量事件保留作历史账目。"""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for table in ("chat_messages", "chat_attachments", "video_jobs", "project_reviews"):
+                connection.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_id,))
+            connection.execute("DELETE FROM series_episodes WHERE project_id = ?", (project_id,))
+            connection.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    def delete_projects(self, project_ids: list[str]) -> list[str]:
+        """批量删除，返回实际被删除的 id（不存在的 id 会被跳过）。"""
+        deleted: list[str] = []
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            for project_id in project_ids:
+                row = connection.execute(
+                    "SELECT 1 FROM projects WHERE id = ?", (project_id,)
+                ).fetchone()
+                if row is None:
+                    continue
+                for table in ("chat_messages", "chat_attachments", "video_jobs", "project_reviews"):
+                    connection.execute(f"DELETE FROM {table} WHERE project_id = ?", (project_id,))
+                connection.execute("DELETE FROM series_episodes WHERE project_id = ?", (project_id,))
+                connection.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+                deleted.append(project_id)
+        return deleted
+
     def add_project_review(
-        self, review: dict[str, Any], *, expected_updated_at: str | None = None
+        self,
+        review: dict[str, Any],
+        *,
+        expected_updated_at: str | None = None,
+        project_update: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         with self._connection() as connection:
             connection.execute("BEGIN IMMEDIATE")
@@ -611,6 +819,10 @@ class ProjectStore:
                 raise KeyError(f"找不到项目 {review['project_id']}。")
             if expected_updated_at is not None and row["updated_at"] != expected_updated_at:
                 raise ProjectRevisionConflict("项目内容已更新，请刷新后再提交审阅。")
+            if project_update is not None:
+                if project_update.get("id") != review["project_id"] or expected_updated_at is None:
+                    raise ValueError("审阅项目更新缺少一致的项目版本。")
+                self._save_project_record(connection, project_update)
             connection.execute(
                 "INSERT INTO project_reviews (id, project_id, created_at, payload) VALUES (?, ?, ?, ?)",
                 (review["id"], review["project_id"], review["created_at"], json.dumps(review, ensure_ascii=False)),
@@ -785,6 +997,16 @@ class ProjectStore:
                 ).fetchall()
         return [json.loads(row["payload"]) for row in rows]
 
+    def latest_usage_event(self, *, modality: str, operation: str) -> dict[str, Any] | None:
+        with self._connection() as connection:
+            row = connection.execute(
+                """SELECT payload FROM usage_events
+                   WHERE modality = ? AND operation = ?
+                   ORDER BY created_at DESC, rowid DESC LIMIT 1""",
+                (modality, operation),
+            ).fetchone()
+        return json.loads(row["payload"]) if row else None
+
     def count_usage_events_since(self, since: str, *, modalities: set[str]) -> int:
         if not modalities:
             return 0
@@ -799,25 +1021,8 @@ class ProjectStore:
         return int(row["total"])
 
     def media_storage_references(self) -> set[str]:
-        pattern = re.compile(r"(?:^|/)media/([^/?#]+)")
-        references: set[str] = set()
-
-        def collect(value: Any) -> None:
-            if isinstance(value, dict):
-                for item in value.values():
-                    collect(item)
-            elif isinstance(value, list):
-                for item in value:
-                    collect(item)
-            elif isinstance(value, str):
-                references.update(match.group(1) for match in pattern.finditer(value))
-
-        with self._connection() as connection:
-            for table in ("projects", "chat_messages", "chat_attachments"):
-                rows = connection.execute(f"SELECT payload FROM {table}").fetchall()
-                for row in rows:
-                    collect(json.loads(row["payload"]))
-        return references
+        """Backwards-compatible alias; the canonical scan covers every payload table."""
+        return self.list_media_references()
 
     def list_chat_messages(self, project_id: str) -> list[dict[str, Any]]:
         with self._connection() as connection:

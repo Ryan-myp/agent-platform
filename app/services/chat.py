@@ -11,7 +11,11 @@ from app.config import Settings
 from app.providers.catalog import ModelProfile
 from app.providers.media import (
     AssetStore,
+    AudioSubmissionUncertainError,
+    ImageSubmissionUncertainError,
     MediaProviderError,
+    VideoLocalizationError,
+    VideoSubmissionUncertainError,
     create_audio_provider,
     create_image_provider,
     create_video_provider,
@@ -23,8 +27,14 @@ from app.services.attachments import (
     ChatAttachmentError,
     ChatAttachmentService,
 )
+from app.services.sandbox import (
+    MAX_CODE_CHARS,
+    KernSandboxRunner,
+    SandboxError,
+    sandbox_supported,
+)
 from app.store import ProjectStore
-from app.services.usage import UsageLimitExceeded, UsageService
+from app.services.usage import UsageLimitExceeded, UsageService, usage_error_fields
 
 
 TOOLS = [
@@ -77,6 +87,30 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "run_python",
+            "description": (
+                "Execute Python in an isolated Linux sandbox only when the user explicitly asks "
+                "to run code. The code has no host files, credentials, or network access. "
+                "The system asks the user to confirm before execution."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "code": {
+                        "type": "string",
+                        "description": "Self-contained Python 3 code without secrets.",
+                        "minLength": 1,
+                        "maxLength": MAX_CODE_CHARS,
+                    },
+                },
+                "required": ["code"],
+                "additionalProperties": False,
+            },
+        },
+    },
 ]
 
 
@@ -84,8 +118,14 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+class ChatConflictError(RuntimeError):
+    """A pending chat action was concurrently consumed or changed."""
+
+
 class ChatService:
     MEDIA_ACTIONS = {"generate_image", "generate_video", "generate_speech"}
+    SANDBOX_ACTIONS = {"run_python"}
+    CONFIRMABLE_ACTIONS = MEDIA_ACTIONS | SANDBOX_ACTIONS
 
     def __init__(
         self,
@@ -94,12 +134,14 @@ class ChatService:
         assets: AssetStore,
         attachment_service: ChatAttachmentService | None = None,
         usage: UsageService | None = None,
+        sandbox_runner: KernSandboxRunner | None = None,
     ):
         self.store = store
         self.settings = settings
         self.assets = assets
         self.attachment_service = attachment_service or ChatAttachmentService(store, assets)
         self.usage = usage or UsageService(store, settings.media_generation_daily_limit)
+        self.sandbox_runner = sandbox_runner
 
     def history(self, project_id: str, limit: int = 50) -> list[dict[str, Any]]:
         if not self.store.get(project_id):
@@ -129,6 +171,8 @@ class ChatService:
         project = self.store.get(project_id)
         if not project:
             raise KeyError("找不到这个创作项目。")
+        expected_project_updated_at = project.get("updated_at")
+        self._recover_uncertain_media(project, project_id)
         attachment_ids = attachment_ids or []
         uploaded = self.attachment_service.get_for_project(project_id, attachment_ids)
         message_text = content.strip()
@@ -144,6 +188,10 @@ class ChatService:
         if not self.settings.profile_is_configured(profile):
             raise RuntimeError(f"模型 {profile.name} 未配置 API Key，请在模型配置中填写。")
 
+        uncertainty_resolution = self._uncertain_resolution(message_text)
+        if self._pending_uncertain_media(project) and uncertainty_resolution:
+            self._resolve_uncertain_media(project, uncertainty_resolution)
+
         pending_action = project.pop("pending_action", None)
         authorized_action = None
         if pending_action and self._is_explicit_confirmation(message_text) and not attachment_ids:
@@ -153,7 +201,11 @@ class ChatService:
             first_title = message_text if content.strip() else uploaded[0]["filename"]
             project["title"] = first_title[:48].strip() or "新对话"
         project["updated_at"] = now_iso()
-        self.store.save(project)
+        if pending_action:
+            if not self.store.save_if_updated_at(project, str(expected_project_updated_at or "")):
+                raise ChatConflictError("待执行媒体操作已被其他请求处理，请刷新对话后再操作。")
+        else:
+            self.store.save(project)
         self._save(project_id, {
             "role": "user",
             "content": message_text,
@@ -169,30 +221,41 @@ class ChatService:
             on_event({"type": "status", "message": "正在读取图片、视频画面和文件内容…"})
         messages.extend(self._provider_messages(project_id, history))
 
-        if authorized_action:
+        if authorized_action and self._authorized_action_allowed(authorized_action):
             call_id = f"confirmed-{uuid4().hex}"
             action_call = {
                 "id": call_id,
                 "name": authorized_action["name"],
                 "arguments": authorized_action["arguments"],
             }
-            result = ChatResult(tool_calls=[action_call])
+            result = ChatResult(
+                tool_calls=[action_call],
+                text="正在执行你刚确认的动作。",
+            )
         else:
+            if authorized_action:
+                project.pop("pending_action", None)
             if on_event:
                 on_event({"type": "status", "message": f"正在连接 {profile.name}…"})
             result = self._request_chat_with_usage(project_id, selected_id, provider, messages, on_event)
 
         generated_attachments: list[dict[str, Any]] = []
-        execute_authorized_action = bool(authorized_action)
-        for _ in range(3):
+        execute_authorized_action = bool(
+            authorized_action and self._authorized_action_allowed(authorized_action)
+        )
+        for turn_index in range(3):
             if not result.tool_calls:
                 break
             if not execute_authorized_action:
-                requested_action = next(
-                    (call for call in result.tool_calls if call.get("name") in self.MEDIA_ACTIONS),
-                    None,
-                )
+                requested_action = self._requested_confirmation_action(result.tool_calls)
                 if requested_action:
+                    if self._pending_uncertain_media(project):
+                        self._save(project_id, {
+                            "role": "assistant",
+                            "content": self._uncertain_block_message(project),
+                            "model": selected_id,
+                        })
+                        return self.history(project_id)
                     project["pending_action"] = {
                         "name": requested_action["name"],
                         "arguments": requested_action.get("arguments", {}),
@@ -203,6 +266,7 @@ class ChatService:
                         "role": "assistant",
                         "content": self._confirmation_message(requested_action),
                         "model": selected_id,
+                        "internal": True,
                     })
                     return self.history(project_id)
 
@@ -226,22 +290,30 @@ class ChatService:
             })
             messages.append({"role": "assistant", "content": result.text or None, "tool_calls": assistant_calls})
             for call in result.tool_calls:
-                if on_event:
-                    labels = {
-                        "generate_image": "正在生成图片…",
-                        "generate_video": "正在生成视频；任务可能需要一些时间…",
-                        "generate_speech": "正在生成语音…",
-                    }
-                    on_event({"type": "status", "message": labels.get(call["name"], "正在处理媒体任务…")})
-                try:
-                    output = self._execute_tool_with_usage(
-                        project_id, call["name"], call.get("arguments", {}), project
-                    )
-                    generated_attachments.extend(output.get("attachments", []))
-                    tool_content = output.get("message", "已完成。")
-                except Exception as error:
-                    tool_content = f"工具执行失败：{error}"
+                if call.get("name") in self.MEDIA_ACTIONS and self._pending_uncertain_media(project):
                     output = {"attachments": []}
+                    tool_content = self._uncertain_block_message(project)
+                else:
+                    if on_event:
+                        labels = {
+                            "generate_image": "正在生成图片…",
+                            "generate_video": "正在生成视频；任务可能需要一些时间…",
+                            "generate_speech": "正在生成语音…",
+                            "run_python": "正在隔离沙箱中运行 Python…",
+                        }
+                        on_event({"type": "status", "message": labels.get(call["name"], "正在处理媒体任务…")})
+                    try:
+                        output = self._execute_tool_with_usage(
+                            project_id, call["name"], call.get("arguments", {}), project
+                        )
+                        generated_attachments.extend(output.get("attachments", []))
+                        tool_content = output.get("message", "已完成。")
+                    except Exception as error:
+                        if self._pending_uncertain_media(project):
+                            tool_content = self._uncertain_block_message(project)
+                        else:
+                            tool_content = f"工具执行失败：{error}"
+                        output = {"attachments": []}
                 messages.append({
                     "role": "tool",
                     "tool_call_id": call["id"],
@@ -277,10 +349,143 @@ class ChatService:
         }
         return normalized in approved
 
+    def _requested_confirmation_action(
+        self, calls: list[dict[str, Any]]
+    ) -> dict[str, Any] | None:
+        for call in calls:
+            name = call.get("name")
+            if name not in self.CONFIRMABLE_ACTIONS:
+                continue
+            if name in self.SANDBOX_ACTIONS and not self.sandbox_enabled():
+                continue
+            return call
+        return None
+
+    def sandbox_enabled(self) -> bool:
+        return bool(
+            self.settings.sandbox_enabled
+            and sandbox_supported()
+            and self.sandbox_runner is not None
+        )
+
+    def _authorized_action_allowed(self, action: dict[str, Any]) -> bool:
+        name = str(action.get("name") or "")
+        if name in self.MEDIA_ACTIONS:
+            return True
+        if name in self.SANDBOX_ACTIONS:
+            return self.sandbox_enabled()
+        return False
+
+    @staticmethod
+    def _uncertain_resolution(message: str) -> str | None:
+        normalized = re.sub(r"[\s，。！!？?、,.；;：:]+", "", message)
+        if not any(marker in normalized for marker in ("已核对", "核对过", "已查")):
+            return None
+        if not any(marker in normalized for marker in ("供应商", "账单")):
+            return None
+        if any(marker in normalized for marker in ("先不重试", "暂不重试", "不再重试", "确认不重试")):
+            return "verified_no_retry"
+        if any(marker in normalized for marker in ("确认重试", "确认重新生成", "确认再次提交")):
+            return "explicit_retry"
+        return None
+
+    @staticmethod
+    def _pending_uncertain_media(project: dict[str, Any]) -> list[dict[str, Any]]:
+        pending = project.get("pending_uncertain_media")
+        return [item for item in pending if isinstance(item, dict)] if isinstance(pending, list) else []
+
+    def _recover_uncertain_media(self, project: dict[str, Any], project_id: str) -> None:
+        history = project.get("uncertain_media_history")
+        resolved_ids = {
+            str(item.get("event_id") or item.get("id"))
+            for item in history if isinstance(item, dict)
+        } if isinstance(history, list) else set()
+        events = self.store.list_usage_events(limit=500, project_id=project_id)
+        events_by_id = {str(item.get("id")): item for item in events if item.get("id")}
+        pending_by_id = {
+            str(item.get("event_id") or item.get("id")): item
+            for item in self._pending_uncertain_media(project)
+            if item.get("event_id") or item.get("id")
+        }
+        for event in events:
+            event_id = str(event.get("id") or "")
+            if (
+                not event_id
+                or event_id in resolved_ids
+                or not str(event.get("operation") or "").startswith("chat.")
+                or event.get("status") not in {"started", "uncertain"}
+            ):
+                continue
+            pending_by_id.setdefault(event_id, {
+                "event_id": event_id,
+                "action": str(event.get("operation", "")).removeprefix("chat."),
+                "modality": event.get("modality"),
+                "created_at": event.get("created_at"),
+                "provider_task_id": event.get("provider_task_id"),
+                "provider_request_id": event.get("provider_request_id"),
+                "error_category": event.get("error_category") or "process_interrupted",
+            })
+            if event.get("status") == "started":
+                self.usage.record(
+                    project_id=project_id,
+                    modality=str(event.get("modality") or "audio"),
+                    model_id=event.get("model_id"),
+                    operation=str(event.get("operation")),
+                    status="uncertain",
+                    error_category="process_interrupted",
+                    error_detail="进程在媒体任务结束前中断；供应商是否已接受请求无法确认，请核对后再决定是否重试。",
+                    provider_task_id=event.get("provider_task_id"),
+                    event_id=event_id,
+                    created_at=event.get("created_at"),
+                )
+        pending = []
+        for event_id, item in pending_by_id.items():
+            event = events_by_id.get(event_id)
+            if event and event.get("status") not in {"started", "uncertain"}:
+                continue
+            pending.append(item)
+        if pending:
+            project["pending_uncertain_media"] = pending[-100:]
+        else:
+            project.pop("pending_uncertain_media", None)
+
+    def _resolve_uncertain_media(self, project: dict[str, Any], resolution: str) -> None:
+        pending = self._pending_uncertain_media(project)
+        history = project.get("uncertain_media_history")
+        if not isinstance(history, list):
+            history = []
+        resolved_at = now_iso()
+        history.extend({**item, "resolution": resolution, "resolved_at": resolved_at} for item in pending)
+        project["uncertain_media_history"] = history[-500:]
+        project.pop("pending_uncertain_media", None)
+
+    @staticmethod
+    def _uncertain_block_message(project: dict[str, Any]) -> str:
+        pending = ChatService._pending_uncertain_media(project)
+        task_ids = sorted({str(item.get("provider_task_id")) for item in pending if item.get("provider_task_id")})
+        detail = f"供应商任务 ID：{', '.join(task_ids)}。" if task_ids else ""
+        return (
+            f"检测到 {len(pending)} 个媒体提交结果尚未核实，已暂停本项目后续图片、视频和语音生成。"
+            f"{detail}请先核对供应商任务状态和账单；核对后暂不重试，请发送“已核对供应商和账单，先不重试”；"
+            "核对后仍需再次生成，请发送“已核对供应商和账单，确认重新生成”。解除本机保护不会取消旧任务，也不能保证不会重复收费。"
+        )
+
     @staticmethod
     def _confirmation_message(call: dict[str, Any]) -> str:
         name = call.get("name", "")
         arguments = call.get("arguments", {}) or {}
+        if name == "run_python":
+            code = str(arguments.get("code") or "")
+            return "\n".join([
+                "我理解你希望我在隔离沙箱中运行下面这段 Python：",
+                "",
+                "```python",
+                code[:8000],
+                "```",
+                "",
+                "沙箱无网络、无宿主文件、无 API Key，限制运行时间、内存、进程数和输出。",
+                "请回复“确认执行”后我再运行；需要调整代码的话，直接告诉我。",
+            ])
         labels = {
             "generate_image": "生成图片",
             "generate_video": "生成视频",
@@ -309,7 +514,7 @@ class ChatService:
         started = time.perf_counter()
         try:
             result = self._request_chat(provider, messages, on_event)
-        except Exception:
+        except Exception as error:
             self.usage.record(
                 project_id=project_id,
                 modality="text",
@@ -318,6 +523,7 @@ class ChatService:
                 status="failed",
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 error_category="provider_error",
+                **usage_error_fields(error),
             )
             raise
         result_usage = getattr(result, "usage", {}) or {}
@@ -338,18 +544,26 @@ class ChatService:
         provider: TextProvider,
         messages: list[dict[str, Any]],
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        tools: list[dict[str, Any]] | None = None,
     ):
+        selected_tools = tools or TOOLS
         try:
             stream_chat = getattr(provider, "chat_stream", None)
             if on_event and callable(stream_chat):
                 return stream_chat(
                     messages=messages,
-                    tools=TOOLS,
+                    tools=selected_tools,
                     on_delta=lambda text: on_event({"type": "delta", "text": text}),
                 )
-            return provider.chat(messages=messages, tools=TOOLS)
+            return provider.chat(messages=messages, tools=selected_tools)
         except Exception as error:
             raise RuntimeError(f"文本模型请求失败：{error}") from error
+
+    @staticmethod
+    def _tools_for() -> list[dict[str, Any]]:
+        # Keep the schema static for provider compatibility; the capability check happens
+        # inside ChatService before a sandbox call can become pending or execute.
+        return TOOLS
 
     def _execute_tool_with_usage(
         self, project_id: str, name: str, arguments: dict[str, Any], project: dict[str, Any]
@@ -359,6 +573,10 @@ class ChatService:
             "generate_video": "video",
             "generate_speech": "audio",
         }.get(name)
+        if name in self.SANDBOX_ACTIONS:
+            if not self.sandbox_enabled():
+                raise SandboxError("当前环境未启用 kern-sandbox Python 执行。")
+            return self._execute_tool(name, arguments, project)
         if modality is None:
             return self._execute_tool(name, arguments, project)
         profile = self._default_profile(modality)
@@ -382,7 +600,44 @@ class ChatService:
             raise
         try:
             output = self._execute_tool(name, arguments, project)
-        except Exception:
+        except (ImageSubmissionUncertainError, VideoSubmissionUncertainError, AudioSubmissionUncertainError) as error:
+            error_fields = usage_error_fields(error)
+            error_category = (
+                "localization_error" if isinstance(error, VideoLocalizationError)
+                else getattr(error, "error_category", "submission_uncertain")
+            )
+            uncertain_item = {
+                "event_id": event["id"],
+                "action": name,
+                "modality": modality,
+                "created_at": event["created_at"],
+                "provider_task_id": getattr(error, "provider_task_id", None),
+                "provider_request_id": error_fields.get("provider_request_id"),
+                "error_category": error_category,
+            }
+            pending = self._pending_uncertain_media(project)
+            if not any(item.get("event_id") == event["id"] for item in pending):
+                pending.append(uncertain_item)
+            project["pending_uncertain_media"] = pending[-100:]
+            project["updated_at"] = now_iso()
+            try:
+                self.store.save(project)
+            finally:
+                self.usage.record(
+                    project_id=project_id,
+                    modality=modality,
+                    model_id=profile.id,
+                    operation=f"chat.{name}",
+                    status="uncertain",
+                    duration_ms=int((time.perf_counter() - started) * 1000),
+                    error_category=uncertain_item["error_category"],
+                    provider_task_id=getattr(error, "provider_task_id", None),
+                    **error_fields,
+                    event_id=event["id"],
+                    created_at=event["created_at"],
+                )
+            raise
+        except Exception as error:
             self.usage.record(
                 project_id=project_id,
                 modality=modality,
@@ -391,6 +646,7 @@ class ChatService:
                 status="failed",
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 error_category="provider_error",
+                **usage_error_fields(error),
                 event_id=event["id"],
                 created_at=event["created_at"],
             )
@@ -451,7 +707,39 @@ class ChatService:
                 "cost": result.get("cost"),
                 "provider_task_id": result.get("task_id"),
             }
+        if name == "run_python":
+            if not self.sandbox_enabled() or self.sandbox_runner is None:
+                raise SandboxError("当前环境未启用 kern-sandbox Python 执行。")
+            code = arguments.get("code")
+            if not isinstance(code, str) or not code.strip():
+                raise SandboxError("code 必须是非空 Python 代码。")
+            if len(code) > MAX_CODE_CHARS:
+                raise SandboxError(f"code 最多 {MAX_CODE_CHARS} 个字符。")
+            result = self.sandbox_runner.run(project_id=project["id"], code=code)
+            message = self._sandbox_result_message(result)
+            return {"message": message, "attachments": [], "sandbox_result": result}
         raise MediaProviderError(f"未知的工具：{name}")
+
+    @staticmethod
+    def _sandbox_result_message(result: dict[str, Any]) -> str:
+        lines = [
+            f"沙箱执行{'成功' if result.get('success') else '未成功'}，"
+            f"退出码 {result.get('exit_code')}。",
+        ]
+        fault = result.get("fault")
+        if isinstance(fault, dict) and (fault.get("type") or fault.get("message")):
+            lines.append(f"隔离层状态：{fault.get('type') or 'fault'} {fault.get('message') or ''}".strip())
+        stdout = str(result.get("stdout") or "")
+        stderr = str(result.get("stderr") or "")
+        if stdout:
+            lines.extend(["", "标准输出：", "```text", stdout, "```"])
+        if stderr:
+            lines.extend(["", "标准错误：", "```text", stderr, "```"])
+        if result.get("stdout_truncated") or result.get("stderr_truncated"):
+            lines.append("输出已达到上限并被截断。")
+        if not stdout and not stderr and not fault:
+            lines.append("代码没有产生标准输出。")
+        return "\n".join(lines)
 
     def _default_profile(self, modality: str) -> ModelProfile:
         profile_id = self.settings.model_catalog.defaults.get(modality)
@@ -480,6 +768,12 @@ class ChatService:
 
         messages = []
         for item in history:
+            if (
+                item.get("role") == "assistant"
+                and item.get("internal")
+                and not item.get("tool_calls")
+            ):
+                continue
             if item.get("internal"):
                 if item.get("role") == "assistant" and item.get("tool_calls"):
                     messages.append({
