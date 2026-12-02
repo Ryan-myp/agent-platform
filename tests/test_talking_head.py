@@ -185,11 +185,14 @@ class StubLipSync:
         self.outcomes = list(outcomes)
         self.calls = 0
         self.subtitles = []
+        self.videos = []
+        self.available = True
 
     def render(self, portrait, suffix, audio_path, workdir, index, ffmpeg,
-               *, screen_text="", font=None):
+               *, screen_text="", font=None, video_path=None):
         self.calls += 1
         self.subtitles.append(screen_text)
+        self.videos.append(video_path)
         outcome = self.outcomes.pop(0) if self.outcomes else ("fail", "唇形环境未就绪")
         if outcome[0] == "clip":
             clip = workdir / f"stub-lip-{index:02d}.mp4"
@@ -207,6 +210,20 @@ class StubOmniHuman:
     def generate_video(self, project):
         self.calls += 1
         return {"asset_url": "https://example.invalid/clip.mp4"}
+
+
+class StubPerformance:
+    ready = True
+
+    def __init__(self, *, fail=False):
+        self.calls = []
+        self.fail = fail
+
+    def generate_video(self, project):
+        self.calls.append(project)
+        if self.fail:
+            raise RuntimeError("供应商限流")
+        return {"asset_url": "https://example.invalid/performance.mp4"}
 
 
 def _fake_runner(cmd, **kwargs):
@@ -360,6 +377,56 @@ def test_render_omnihuman_takes_priority_over_lipsync(tmp_path: Path):
     assert omni.calls == 2
 
 
+def test_render_performance_base_preserves_body_and_gestures(tmp_path: Path):
+    performance = StubPerformance()
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=performance, lipsync=lipsync,
+    )
+    service._download = lambda url, target: target.write_bytes(b"PERFORMANCE_MP4" * 200)
+    result = service.render(project["id"], "vc-1")
+    assert result["performance_segments"] == 2
+    assert result["lipsync_segments"] == 2
+    assert result["lip_sync"] is True
+    assert result["performance_notes"] == []
+    assert performance.calls and all(call["reference_images"] for call in performance.calls)
+    assert "手势" in performance.calls[0]["video_prompt"]
+    assert lipsync.calls == 2
+    assert all(path is not None and path.name.startswith("performance-") for path in lipsync.videos)
+
+
+def test_render_performance_failure_falls_back_to_static_lipsync(tmp_path: Path):
+    performance = StubPerformance(fail=True)
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=performance, lipsync=lipsync,
+    )
+    result = service.render(project["id"], "vc-1")
+    assert result["performance_segments"] == 0
+    assert result["lipsync_segments"] == 2
+    assert result["lip_sync"] is True
+    assert len(result["performance_notes"]) == 2
+    assert lipsync.videos == [None, None]
+
+
+def test_render_performance_tracking_failure_retries_static_lipsync(tmp_path: Path):
+    performance = StubPerformance()
+    lipsync = StubLipSync([
+        ("fail", "人脸跟踪丢失"), ("clip",),
+        ("fail", "人脸跟踪丢失"), ("clip",),
+    ])
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=performance, lipsync=lipsync,
+    )
+    service._download = lambda url, target: target.write_bytes(b"PERFORMANCE_MP4" * 200)
+    result = service.render(project["id"], "vc-1")
+    assert result["performance_segments"] == 0
+    assert result["lipsync_segments"] == 2
+    assert result["lip_sync"] is True
+    assert lipsync.calls == 4
+    assert len(result["performance_notes"]) == 2
+
+
 def test_render_records_output_on_project(tmp_path: Path):
     lipsync = StubLipSync([("clip",), ("clip",)])
     service, project = _service_with_portrait(tmp_path, lipsync=lipsync)
@@ -410,6 +477,35 @@ def test_lipsync_renderer_passes_screen_text_to_cli(tmp_path: Path):
     cmd = captured["cmd"]
     assert cmd[cmd.index("--subtitle") + 1] == "会提问 > 选模型"
     assert cmd[cmd.index("--font") + 1].endswith("STHeiti Medium.ttc")
+
+
+def test_lipsync_renderer_passes_video_base_to_cli(tmp_path: Path):
+    config = LipSyncConfig(
+        python=tmp_path / "python", script=tmp_path / "cli.py",
+        root=tmp_path / "Wav2Lip", checkpoint=tmp_path / "gan.pth",
+    )
+    for path in (config.python, config.script, config.checkpoint):
+        path.write_bytes(b"x")
+    config.root.mkdir()
+    captured = {}
+
+    def runner(cmd, **kwargs):
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"MP4DATA" * 100)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    renderer = LocalLipSyncRenderer(config, runner=runner)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    audio = tmp_path / "seg.wav"
+    audio.write_bytes(b"RIFF")
+    base = workdir / "base.mp4"
+    base.write_bytes(b"BASE_MP4")
+    clip, note = renderer.render(
+        b"PNG", ".png", audio, workdir, 1, "ffmpeg", video_path=base,
+    )
+    assert clip is not None and note is None
+    assert captured["cmd"][captured["cmd"].index("--video") + 1] == str(base)
 
 
 def test_lipsync_renderer_omits_subtitle_flags_when_blank(tmp_path: Path):
