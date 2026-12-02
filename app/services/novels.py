@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from app.config import Settings
 from app.providers.text import create_text_provider
-from app.services.usage import UsageService
+from app.services.usage import UsageService, usage_error_fields
 from app.store import ProjectStore
 
 
@@ -280,6 +280,7 @@ class NovelService:
                 operation=operation, status="failed",
                 duration_ms=int((time.perf_counter() - started) * 1000),
                 error_category="provider_error",
+                **usage_error_fields(error),
             )
             raise NovelError(f"文本模型调用失败：{error}", 502) from error
         self.usage.record(

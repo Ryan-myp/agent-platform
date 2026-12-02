@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import re
 import threading
 from typing import Any
 from uuid import uuid4
@@ -9,6 +10,60 @@ from uuid import uuid4
 from app.store import ProjectStore
 
 MEDIA_MODALITIES = {"image", "video", "audio"}
+_ERROR_DETAIL_LIMIT = 600
+_SECRET_PATTERNS = (
+    (re.compile(r"(?i)\b(bearer\s+)[A-Za-z0-9._~+/=-]+"), r"\1[REDACTED]"),
+    (
+        re.compile(
+            r"(?i)\b(api[-_ ]?key|access[-_ ]?token|refresh[-_ ]?token|client[-_ ]?secret|authorization|password)(\s*[:=]\s*)(?:bearer\s+)?([\"']?)[^\s\"',;}]+"
+        ),
+        r"\1\2[REDACTED]",
+    ),
+    (re.compile(r"\b(?:sk|xai)-[A-Za-z0-9_-]{12,}\b", re.IGNORECASE), "[REDACTED_KEY]"),
+)
+
+
+def sanitize_error_detail(value: Any) -> str | None:
+    """Keep a short diagnostic message, never request bodies or obvious credentials."""
+    if value is None:
+        return None
+    detail = " ".join(str(value).split())
+    if not detail:
+        return None
+    for pattern, replacement in _SECRET_PATTERNS:
+        detail = pattern.sub(replacement, detail)
+    return detail[:_ERROR_DETAIL_LIMIT]
+
+
+def usage_error_fields(error: BaseException) -> dict[str, Any]:
+    """Extract safe provider diagnostics through wrapped exception chains."""
+    status_code = None
+    request_id = None
+    detail = None
+    current: BaseException | None = error
+    visited: set[int] = set()
+    while current is not None and id(current) not in visited:
+        visited.add(id(current))
+        status_code = status_code or getattr(current, "provider_status_code", None) or getattr(current, "status_code", None)
+        request_id = request_id or getattr(current, "provider_request_id", None) or getattr(current, "request_id", None)
+        detail = detail or getattr(current, "diagnostic_detail", None)
+        if status_code is None:
+            match = re.search(r"\bHTTP\s+(\d{3})\b", str(current), re.IGNORECASE)
+            if match:
+                status_code = int(match.group(1))
+        if request_id is None:
+            match = re.search(
+                r"(?i)\b(?:x-request-id|request[_ -]?id|trace[_ -]?id)\s*[:=]\s*([A-Za-z0-9._:-]{4,})",
+                str(current),
+            )
+            if match:
+                request_id = match.group(1)
+        current = current.__cause__ or current.__context__
+    return {
+        "provider_status_code": int(status_code) if status_code is not None else None,
+        "provider_request_id": sanitize_error_detail(request_id),
+        "error_detail": sanitize_error_detail(detail or error),
+    }
 
 
 class UsageLimitExceeded(RuntimeError):
@@ -49,6 +104,8 @@ class UsageService:
         event_id: str | None = None,
         created_at: str | None = None,
         status: str = "started",
+        resolution: str | None = None,
+        resolves_event_id: str | None = None,
     ) -> dict[str, Any]:
         if modality not in MEDIA_MODALITIES:
             raise ValueError("媒体用量只能使用 image/video/audio 模态。")
@@ -60,6 +117,8 @@ class UsageService:
                 model_id=model_id,
                 operation=operation,
                 status=status,
+                resolution=resolution,
+                resolves_event_id=resolves_event_id,
                 event_id=event_id,
                 created_at=created_at,
             )
@@ -77,7 +136,12 @@ class UsageService:
         output_tokens: int | None = None,
         cost: float | None = None,
         error_category: str | None = None,
+        error_detail: str | None = None,
+        provider_status_code: int | None = None,
+        provider_request_id: str | None = None,
         provider_task_id: str | None = None,
+        resolution: str | None = None,
+        resolves_event_id: str | None = None,
         event_id: str | None = None,
         created_at: str | None = None,
     ) -> dict[str, Any]:
@@ -94,8 +158,15 @@ class UsageService:
             "output_tokens": max(0, int(output_tokens)) if output_tokens is not None else None,
             "cost": float(cost) if cost is not None else None,
             "error_category": error_category,
+            "error_detail": sanitize_error_detail(error_detail),
+            "provider_status_code": int(provider_status_code) if provider_status_code is not None else None,
+            "provider_request_id": sanitize_error_detail(provider_request_id),
             "provider_task_id": provider_task_id,
         }
+        if resolution:
+            event["resolution"] = resolution
+        if resolves_event_id:
+            event["resolves_event_id"] = resolves_event_id
         return self.store.record_usage_event(event)
 
     def summary(self, *, limit: int = 100) -> dict[str, Any]:
@@ -108,6 +179,7 @@ class UsageService:
                 "calls": 0,
                 "succeeded": 0,
                 "failed": 0,
+                "uncertain": 0,
                 "duration_ms": 0,
                 "known_cost": 0.0,
                 "cost_events": 0,
@@ -123,7 +195,9 @@ class UsageService:
                 row["calls"] += 1
             if event.get("status") in {"succeeded", "completed", "ready"}:
                 row["succeeded"] += 1
-            elif event.get("status") in {"failed", "timed_out", "stalled", "interrupted", "uncertain"}:
+            elif event.get("status") == "uncertain":
+                row["uncertain"] += 1
+            elif event.get("status") in {"failed", "timed_out", "stalled", "interrupted"}:
                 row["failed"] += 1
             row["duration_ms"] += int(event.get("duration_ms") or 0)
             row["input_tokens"] += int(event.get("input_tokens") or 0)
