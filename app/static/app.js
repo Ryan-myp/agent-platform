@@ -1,12 +1,14 @@
 let videoJobPollTimer = null;
 let videoJobPollInFlight = false;
 let storageCleanupPreview = null;
-const EXPECTED_API_CONTRACT_VERSION = 7;
+const EXPECTED_API_CONTRACT_VERSION = 18;
 
 const state = {
   config: null,
   projects: [],
+  projectFilter: "",
   series: [],
+  brandKits: [],
   novels: [],
   activeNovel: null,
   activeSeriesAssets: [],
@@ -25,7 +27,7 @@ const state = {
   chatSending: false,
   pendingUploads: [],
   renameProjectId: null,
-  recordFilter: "all",
+  recordQuery: null,
   viewMode: "new",
   reviewHydrating: false,
   canvasProjectId: null,
@@ -39,11 +41,22 @@ const state = {
   canvasSaveQueued: false,
   canvasSaveError: "",
   canvasConflictProject: null,
+  canvasReturnMode: "workflow",
+  canvasReturnStage: null,
+  returnToProductionCanvasProjectId: null,
 };
 
 const workspace = document.querySelector("#workspace");
+let narrationVoiceMeta = null;
+let bgmTrackList = null;
+let sfxTrackList = null;
+const NARRATION_VOICE_FALLBACKS = [["Tingting", "Tingting · 普通话"], ["Meijia", "Meijia · 台湾国语"], ["Sinji", "Sinji · 粤语"]];
 const notice = document.querySelector("#notice");
 const projectList = document.querySelector("#project-list");
+const noticeText = document.querySelector("#notice-text");
+const noticeClose = document.querySelector("#notice-close");
+const sideFilter = document.querySelector("#side-filter");
+const projectFilterInput = document.querySelector("#project-filter");
 const modelSelect = document.querySelector("#model-select");
 const modelsDialog = document.querySelector("#models-dialog");
 const usageDialog = document.querySelector("#usage-dialog");
@@ -250,7 +263,7 @@ async function api(path, options = {}) {
 function showCompatibilityStatus(status) {
   const banner = document.querySelector("#compatibility-status");
   if (!banner) return;
-  const required = ["series", "series_transfer", "story_continuity_ledger", "episode_outlines", "longform_novels", "shot_asset_links", "local_video_assembly", "local_subtitles", "assembly_presets", "local_visual_assets", "quality_checks", "story_quality_review", "scheduled_backups", "video_jobs", "content_revisions", "production_delivery", "production_reviews", "manual_storyboard_canvas"];
+  const required = ["series", "series_transfer", "brand_kits", "story_continuity_ledger", "episode_outlines", "longform_novels", "shot_asset_links", "local_video_assembly", "local_subtitles", "assembly_presets", "local_visual_assets", "quality_checks", "story_quality_review", "scheduled_backups", "video_jobs", "content_revisions", "production_delivery", "production_reviews", "review_revision_plans", "manual_storyboard_canvas", "external_video_native_media", "reviewed_shot_keyframes", "image_submission_uncertainty", "video_output_localization_uncertainty", "image_output_localization_warnings", "audio_transcription_uncertainty_protection", "kern_python_sandbox"];
   const missing = required.filter((feature) => !status?.features?.includes(feature));
   const messages = [];
   const clientVersion = document.querySelector('meta[name="client-bundle-version"]')?.content || "未知";
@@ -284,10 +297,30 @@ function showCompatibilityStatus(status) {
   banner.querySelector("#reload-page")?.addEventListener("click", () => window.location.reload());
 }
 
+let noticeTimer = null;
+
+function hideNotice() {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
+  notice.hidden = true;
+  noticeText.textContent = "";
+  notice.classList.remove("notice-error");
+}
+
 function showNotice(message, isError = false) {
+  if (noticeTimer) {
+    clearTimeout(noticeTimer);
+    noticeTimer = null;
+  }
   notice.hidden = !message;
-  notice.textContent = message || "";
+  noticeText.textContent = message || "";
   notice.classList.toggle("notice-error", isError);
+  // 成功提示自动收起，错误保留到用户关闭或下一次提示，避免看漏
+  if (message && !isError) {
+    noticeTimer = setTimeout(() => hideNotice(), 6000);
+  }
 }
 
 function showChatStatus(message, isError = false) {
@@ -411,10 +444,17 @@ function addPendingUploads(fileList) {
   renderPendingAttachments();
 }
 
+const SIDEBAR_FILTER_THRESHOLD = 6;
+
 function renderProjects() {
   const recentProjects = state.projects.filter((project) => !project.archived);
-  projectList.innerHTML = recentProjects.length
-    ? recentProjects.map((project) => `
+  const keyword = state.projectFilter.trim().toLowerCase();
+  const filtered = keyword
+    ? recentProjects.filter((project) => String(project.title || "").toLowerCase().includes(keyword))
+    : recentProjects;
+  if (sideFilter) sideFilter.hidden = recentProjects.length < SIDEBAR_FILTER_THRESHOLD;
+  projectList.innerHTML = filtered.length
+    ? filtered.map((project) => `
       <div class="project-entry">
         <button class="project-link ${state.project?.id === project.id ? "is-active" : ""}"
           type="button" data-project-id="${escapeHTML(project.id)}" ${state.project?.id === project.id ? 'aria-current="page"' : ""}>
@@ -426,7 +466,9 @@ function renderProjects() {
           <button type="button" data-archive-project="${escapeHTML(project.id)}" aria-label="从最近对话移除：${escapeHTML(project.title)}" title="从最近对话移除">×</button>
         </span>
       </div>`).join("")
-    : '<p class="empty-projects">你的对话和创作流程会出现在这里。</p>';
+    : keyword
+      ? `<p class="empty-projects">没有匹配「${escapeHTML(state.projectFilter.trim())}」的对话。</p>`
+      : '<p class="empty-projects">你的对话和创作流程会出现在这里。</p>';
   projectList.querySelectorAll("[data-project-id]").forEach((button) => {
     button.addEventListener("click", () => openProject(button.dataset.projectId));
   });
@@ -454,7 +496,7 @@ const TRACK_SETUP_COPY = {
     platform: "发布平台",
     duration: "视频时长（秒）",
     style: "整体风格",
-    note: "创建后进入品牌营销工作台；每一步可先审阅和确认，媒体生成只会在你明确触发时调用已配置的服务。",
+    note: "创建后进入品牌营销工作台。建议补充已核实的产品事实、可展示的真实演示材料和唯一 CTA，避免脚本退化成泛化口号；媒体生成仍只会在你明确触发时调用。",
     defaults: { platform: "抖音 / Reels / Shorts", style: "真实、清晰、有记忆点" },
     placeholders: {
       business: "例如：为小型咖啡馆提供会员运营工具",
@@ -483,6 +525,12 @@ const TRACK_SETUP_COPY = {
 
 function updateWorkflowTrackCopy(track) {
   const copy = TRACK_SETUP_COPY[track] || TRACK_SETUP_COPY.marketing;
+  const marketingEvidence = document.querySelector("#marketing-evidence");
+  if (marketingEvidence) {
+    const marketingEnabled = track === "marketing";
+    marketingEvidence.hidden = !marketingEnabled;
+    marketingEvidence.querySelectorAll("textarea, input, select").forEach((field) => { field.disabled = !marketingEnabled; });
+  }
   const seriesAssociation = document.querySelector("#series-association");
   if (seriesAssociation) {
     const dramaEnabled = track === "drama";
@@ -524,6 +572,7 @@ function renderWorkflowSetup() {
   viewToggle.disabled = true;
   syncModelControl();
   const availableSeries = (state.series || []).filter((series) => !series.archived);
+  const availableBrandKits = (state.brandKits || []).filter((kit) => !kit.archived);
   const selectedSeriesId = availableSeries.some((series) => series.id === state.selectedSeriesId)
     ? state.selectedSeriesId
     : "";
@@ -546,6 +595,19 @@ function renderWorkflowSetup() {
           <label><span data-track-label="product">这次要介绍什么？</span><input name="product" required maxlength="300" placeholder="产品、服务或活动名称" /></label>
         </div>
         <label><span data-track-label="audience">你希望触达谁？</span><textarea name="audience" required maxlength="500" rows="2" placeholder="描述目标用户、他们关心的问题或使用场景"></textarea></label>
+        <section id="marketing-evidence" class="marketing-evidence-fields" aria-labelledby="marketing-evidence-title">
+          <h2 id="marketing-evidence-title">营销内容素材（建议填写）</h2>
+          <p class="form-note">内容有变化，先靠事实和演示素材；没有提供的功能、界面、数据或证言不会被当作事实补写。</p>
+          <label for="marketing-product-facts">已核实的功能 / 卖点及来源<textarea id="marketing-product-facts" name="product_facts" maxlength="2000" rows="3" placeholder="每行一个事实；注明官网自述、说明文档或其他来源，以及适用限制。留空表示暂未确认。"></textarea></label>
+          <label for="marketing-demo-material">可实际展示的界面、操作步骤或素材<textarea id="marketing-demo-material" name="demo_material" maxlength="1200" rows="2" placeholder="例如：真实页面地址 / 截图、可演示的配置步骤、产品实物镜头。没有就留空，不伪造 UI。"></textarea></label>
+          <label for="marketing-demo-steps">产品操作镜头（每行一个动作，按顺序）<textarea id="marketing-demo-steps" name="product_demo_steps" maxlength="4000" rows="3" placeholder="例如：打开模型广场\n选择 Claude\n复制 API Key\n修改 base URL\n发起请求并看到成功响应"></textarea></label>
+          <label for="marketing-cta">希望观众采取的下一步（可选）<input id="marketing-cta" name="cta" maxlength="300" placeholder="例如：访问官网查看接入文档"></label>
+          <div class="brand-kit-create-choice"><label for="create-brand-kit">复用品牌资料包<select id="create-brand-kit" name="brand_kit_id" aria-describedby="create-brand-kit-help"><option value="">不关联</option>${availableBrandKits.map((kit) => `<option value="${escapeHTML(kit.id)}">${escapeHTML(kit.name)} · v${escapeHTML(kit.version)}</option>`).join("")}</select></label><button class="button button-subtle" id="manage-brand-kits-from-setup" type="button">管理品牌资料</button></div>
+          <p id="create-brand-kit-help" class="form-note">项目会保存所选资料包的版本快照；后续资料包修改不会静默改变旧项目。Logo 仅作参考，不会自动叠加到视频。</p>
+          <label for="marketing-audio-mode">声音方案<select id="marketing-audio-mode" name="audio_mode"><option value="voiceover_music" selected>旁白 + 配乐（建议）</option><option value="music_only">纯配乐</option><option value="silent">明确静音</option></select></label>
+          <p class="form-note">该选择会约束脚本和剪辑方案；实际合成时仍需生成旁白或选择音轨。静音也可以，但应是有意决定。</p>
+          <input type="hidden" name="marketing_gate_mode" value="strict" />
+        </section>
         <div class="form-row form-row-three">
           <label><span data-track-label="platform">发布平台</span><input name="platform" value="抖音 / Reels / Shorts" maxlength="100" /></label>
           <label><span data-track-label="duration">视频时长（秒）</span><input name="duration_seconds" type="number" min="6" max="180" value="30" required /></label>
@@ -592,6 +654,7 @@ function renderWorkflowSetup() {
     input.addEventListener("input", () => { input.dataset.userEdited = "true"; });
   }
   trackSelect.addEventListener("change", () => updateWorkflowTrackCopy(trackSelect.value));
+  createForm.querySelector("#manage-brand-kits-from-setup")?.addEventListener("click", showBrandKitLibrary);
   createForm.querySelector("#series-select").addEventListener("change", (event) => {
     state.selectedSeriesId = event.currentTarget.value || null;
   });
@@ -622,13 +685,44 @@ function renderEditPlan(plan = {}) {
   return `<dl class="edit-plan-list">${fields.map(([label, value]) => `<div><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(value)}</dd></div>`).join("")}</dl>`;
 }
 
+function renderContinuityReport(report) {
+  if (!report || typeof report !== "object") return "";
+  const issues = Array.isArray(report.issues) ? report.issues : [];
+  if (!issues.length) {
+    return `<section class="continuity-card continuity-ok"><div class="scene-plan-heading"><div><p class="section-kicker">镜间承接检查</p><h3>故事与动作已接上</h3></div><span>${Number(report.linked_shots) || 0} / ${Number(report.shot_count) || 0} 镜有完整起止状态</span></div></section>`;
+  }
+  const items = issues.map((issue) => `<li><strong>${escapeHTML(issue.shot_id || "")}</strong><span>${escapeHTML(issue.detail || "")}</span></li>`).join("");
+  return `<section class="continuity-card continuity-warn"><div class="scene-plan-heading"><div><p class="section-kicker">镜间承接检查</p><h3>${issues.length} 处需要确认</h3></div><span>不阻断生成，但会明显影响连贯性</span></div><ul class="continuity-issues">${items}</ul></section>`;
+}
+
+function sfxSummary(shot) {
+  const fallback = typeof shot.sfx_volume === "number" ? shot.sfx_volume : null;
+  const items = Array.isArray(shot.sfx)
+    ? shot.sfx.map((entry) => (typeof entry === "string" ? { label: entry } : entry || {}))
+    : shot.sfx ? [{ label: String(shot.sfx), volume: fallback }] : [];
+  return items
+    .filter((entry) => String(entry.label || "").trim())
+    .map((entry) => {
+      const label = String(entry.label || "").trim();
+      const volume = typeof entry.volume === "number" ? entry.volume : fallback;
+      if (volume === 0) return `${label}（已静音）`;
+      if (typeof volume === "number") return `${label}（音量 ${Math.round(volume * 100)}%）`;
+      return label;
+    })
+    .join("、");
+}
+
 function renderScenePlanPreview(content) {
   const plan = parseScenePlan(content);
   if (!plan) return '<p class="scene-plan-invalid" role="status">目前不是有效的镜头任务 JSON。请切回编辑，修复格式后保存。</p>';
   const shots = plan.shots.map((shot, index) => `<article class="scene-plan-shot">
     <header><div><p class="section-kicker">${escapeHTML(shot.shot_id || `S${String(index + 1).padStart(2, "0")}`)} · ${escapeHTML(shot.duration_seconds || "—")} 秒 · ${escapeHTML(shot.aspect_ratio || "—")}</p><h3>${escapeHTML(shot.purpose || shot.visual_description || "镜头任务")}</h3></div></header>
     ${shot.visual_description ? `<p>${escapeHTML(shot.visual_description)}</p>` : ""}
-    ${shot.voiceover ? `<p><strong>口播：</strong>${escapeHTML(shot.voiceover)}</p>` : ""}
+    ${shot.action ? `<p><strong>动作：</strong>${escapeHTML(shot.action)}</p>` : ""}
+    ${shot.entry_state || shot.exit_state ? `<p><strong>起止：</strong>${escapeHTML(shot.entry_state || "—")} → ${escapeHTML(shot.exit_state || "—")}</p>` : ""}
+    ${shot.dialogue ? `<p><strong>台词${shot.speaker ? `（${escapeHTML(shot.speaker)}）` : ""}：</strong>${escapeHTML(shot.dialogue)}</p>` : ""}
+    ${shot.voiceover ? `<p><strong>旁白：</strong>${escapeHTML(shot.voiceover)}</p>` : ""}
+    ${sfxSummary(shot) ? `<p><strong>音效：</strong>${escapeHTML(sfxSummary(shot))}</p>` : ""}
     ${shot.screen_text ? `<p><strong>屏幕文字：</strong>${escapeHTML(shot.screen_text)}</p>` : ""}
     <details><summary>图片 / 视频提示词与连续性</summary><dl class="edit-plan-list">
       ${[["图片提示词", shot.image_prompt], ["视频提示词", shot.video_prompt], ["连续性", shot.continuity], ["避免项", shot.negative_prompt]].filter(([, value]) => String(value || "").trim()).map(([label, value]) => `<div><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(value)}</dd></div>`).join("")}
@@ -640,7 +734,7 @@ function renderScenePlanPreview(content) {
 function assetStatusLabel(asset = {}) {
   return ({
     pending: "待生成", queued: "后台排队中", submitting: "正在提交", generating: "生成中",
-    ready: "已生成", failed: "生成失败", interrupted: "提交结果待核对", stale: "需重新生成",
+    ready: "已生成", review: "待人工确认", failed: "生成失败", interrupted: "提交结果待核对", stale: "需重新生成",
     cancelled: "本地队列已取消", timed_out: "监控超时（可恢复查询）", stalled: "查询暂停（可恢复）",
   })[asset.status] || "待生成";
 }
@@ -669,6 +763,34 @@ function renderShotAssetAssignment(shot) {
 
 const reviewDecisionLabels = { approved: "通过", revision_requested: "需修改", comment: "意见" };
 const reviewCategoryLabels = { general: "综合", story: "故事", continuity: "连续性", visual: "画面", audio: "声音", editing: "剪辑", subtitle: "字幕", technical: "技术", other: "其他" };
+const revisionPlanStatusLabels = { draft: "草稿", queued: "已排队", applied: "已用于新版本", stale: "源版本已变化" };
+
+function renderReviewRevisionPlan(project, record) {
+  const plan = record.revision_plan;
+  if (!plan) return "";
+  const stale = Boolean(plan.is_stale);
+  const finished = plan.status === "applied" || plan.status === "stale";
+  const disabled = stale || finished;
+  const instructionId = `revision-plan-${record.id}`;
+  const statusLabel = stale ? "源版本已变化" : (revisionPlanStatusLabels[plan.status] || "待处理");
+  const explanation = stale
+    ? "此计划对应旧内容版本，不会注入生成提示词。请针对当前版本重新提交审阅。"
+    : plan.status === "applied"
+      ? "该计划已用于生成新版本；原审阅记录保持不变。"
+      : plan.status === "queued"
+        ? "已排队；仅在你下一次手动生成此阶段时使用，不会自动调用模型。"
+        : "草稿不会影响生成；确认排队后，才会用于你下一次手动生成此阶段。";
+  return `<form class="review-revision-plan ${stale ? "is-stale" : ""}" data-review-revision-plan data-review-id="${escapeHTML(record.id)}">
+    <div class="review-revision-plan-heading"><strong>审阅修订计划</strong><span>${escapeHTML(statusLabel)}</span></div>
+    <label for="${escapeHTML(instructionId)}">修改要求<textarea id="${escapeHTML(instructionId)}" name="instruction" maxlength="2000" rows="3" ${disabled ? "disabled" : ""}>${escapeHTML(plan.instruction || "")}</textarea></label>
+    <input type="hidden" name="expected_updated_at" value="${escapeHTML(project.updated_at || "")}" />
+    <p role="status">${escapeHTML(explanation)}</p>
+    <div class="review-revision-plan-footer"><small>确认只保存生成指引，不会自动生成或产生供应商费用。</small><div>
+      <button class="button button-subtle" type="submit" data-plan-status="draft" ${disabled ? "disabled" : ""}>${plan.status === "queued" ? "取消排队并保存草稿" : "保存草稿"}</button>
+      <button class="button button-primary" type="submit" data-plan-status="queued" ${disabled ? "disabled" : ""}>确认用于下次生成</button>
+    </div></div>
+  </form>`;
+}
 
 function renderReviewPanel(project, targetType, targetId = "") {
   const key = targetType === "clip" ? `clip:${targetId}` : targetType;
@@ -676,13 +798,16 @@ function renderReviewPanel(project, targetType, targetId = "") {
   const records = (project.review_records || []).filter((item) => item.target_type === targetType && (item.target_id || "") === targetId);
   const titleId = `review-title-${targetType}-${targetId || "main"}`;
   const history = records.slice(0, 3).map((record) => `<li class="review-history-item ${record.is_current ? "is-current" : "is-historical"}">
-    <div class="review-history-meta"><strong>${escapeHTML(reviewDecisionLabels[record.decision] || "意见")}</strong><span>${escapeHTML(reviewCategoryLabels[record.category] || record.category || "综合")}</span>${record.timecode ? `<span>时间码 ${escapeHTML(record.timecode)}</span>` : ""}<time>${escapeHTML(recordDate(record.created_at))}</time><span class="review-version-badge">${record.is_current ? "当前版本" : "旧版本"}</span></div>
-    ${record.note ? `<p>${escapeHTML(record.note)}</p>` : ""}</li>`).join("");
+    <div class="review-history-meta"><strong>${escapeHTML(reviewDecisionLabels[record.decision] || "意见")}</strong><span>${escapeHTML(reviewCategoryLabels[record.category] || record.category || "综合")}</span>${record.timecode ? `<span>时间码 ${escapeHTML(record.timecode)}</span>` : ""}<time>${escapeHTML(recordDate(record.created_at))}</time><span class="review-version-badge">${record.is_current ? "当前版本" : "旧版本"}</span>${record.revision_plan ? `<span class="review-plan-status">修订计划：${escapeHTML(record.revision_plan.is_stale ? "源版本已变化" : revisionPlanStatusLabels[record.revision_plan.status] || "待处理")}</span>` : ""}</div>
+    ${record.note ? `<p>${escapeHTML(record.note)}</p>` : ""}${record.decision === "revision_requested" && !["script", "storyboard"].includes(targetType) ? `<p class="review-plan-note">镜头与成片意见只留存为审计记录，不会自动触发再生成。</p>` : ""}</li>`).join("");
+  const actionablePlans = records.filter((record) => ["draft", "queued"].includes(record.revision_plan?.status));
+  const planMarkup = actionablePlans.length ? `<section class="review-revision-plans" aria-label="待处理审阅修订计划"><div class="review-revision-plans-heading"><strong>审阅修订计划</strong><span>${actionablePlans.length} 条</span></div>${actionablePlans.map((record) => renderReviewRevisionPlan(project, record)).join("")}</section>` : "";
   const disabled = !target?.available;
   return `<section class="review-panel" aria-labelledby="${escapeHTML(titleId)}">
     <div class="review-panel-heading"><div><p class="section-kicker">人工审阅 · 绑定内容版本</p><h3 id="${escapeHTML(titleId)}">审阅与修改意见</h3></div><span>${records.length ? `${records.length} 条记录` : "尚无审阅记录"}</span></div>
     ${disabled ? `<p class="review-unavailable" role="status">${escapeHTML(target?.reason || "当前版本尚不可审阅。")}</p>` : `<p class="review-version-note">提交后会绑定当前版本；内容或媒体更新后，旧意见仍保留并标记为历史记录。</p>`}
     ${history ? `<ol class="review-history">${history}</ol>` : records.length ? `<p class="record-output-empty">此目标暂无意见。</p>` : ""}
+    ${planMarkup}
     ${records.length > 3 ? `<small class="review-more-note">此目标共 ${records.length} 条；完整历史见项目制作记录。</small>` : ""}
     <form class="review-form" data-review-form data-review-target-type="${escapeHTML(targetType)}" data-review-target-id="${escapeHTML(targetId)}">
       <input type="hidden" name="target_revision" value="${escapeHTML(target?.revision || "")}" />
@@ -697,16 +822,140 @@ function renderReviewPanel(project, targetType, targetId = "") {
   </section>`;
 }
 
+function narrationHoldNote(finalVideo) {
+  const holds = Array.isArray(finalVideo?.narration_holds) ? finalVideo.narration_holds : [];
+  if (!holds.length) return "";
+  return `<ul class="assembly-stale-note" role="status">${holds.map((item) => `<li>${escapeHTML(item.shot_id)} 旁白 ${escapeHTML(item.narration_seconds)} 秒长于画面 ${escapeHTML(item.clip_seconds)} 秒；已定格末帧延长 ${escapeHTML(item.extended_seconds)} 秒，台词完整保留。</li>`).join("")}</ul>`;
+}
+
+function finalDurationNote(finalVideo, brief = {}) {
+  const notes = [];
+  const actual = Number(finalVideo?.duration_seconds);
+  const target = Number(finalVideo?.duration_target_seconds ?? brief?.duration_seconds);
+  if (Number.isFinite(actual) && actual > 0 && Number.isFinite(target) && target > 0) {
+    const storedDelta = finalVideo?.duration_delta_seconds;
+    const delta = storedDelta !== null && storedDelta !== undefined && Number.isFinite(Number(storedDelta))
+      ? Number(storedDelta) : actual - target;
+    const storedPercent = finalVideo?.duration_delta_percent;
+    const percent = storedPercent !== null && storedPercent !== undefined && Number.isFinite(Number(storedPercent))
+      ? Number(storedPercent) : delta / target * 100;
+    const difference = Math.abs(delta) < 0.005
+      ? "与目标一致"
+      : `${delta > 0 ? "多" : "少"} ${Math.abs(delta).toFixed(2)} 秒（${delta > 0 ? "+" : ""}${percent.toFixed(1)}%）`;
+    notes.push(`<p class="assembly-subtitle-note" role="status">目标 ${target.toFixed(2)} 秒 / 成片实长 ${actual.toFixed(2)} 秒；${difference}。</p>`);
+  }
+
+  const gaps = Array.isArray(finalVideo?.duration_gaps) ? finalVideo.duration_gaps : [];
+  const planned = Number(finalVideo?.duration_planned_seconds);
+  if (gaps.length && Number.isFinite(planned) && Number.isFinite(actual)) {
+    const short = gaps.filter((item) => Number(item.gap) > 0.15);
+    if (short.length) {
+      const detail = short
+        .map((item) => `${escapeHTML(item.shot_id)} 计划 ${escapeHTML(item.planned)} 秒 / 实际 ${escapeHTML(item.actual)} 秒`)
+        .join("；");
+      notes.push(`<p class="assembly-stale-note" role="status">成片比镜头计划短 ${(planned - actual).toFixed(2)} 秒（${detail}）。差额需拆成更短的镜头后重新生成再合成。</p>`);
+    }
+  }
+  return notes.join("");
+}
+
+function finalQualityNote(finalVideo) {
+  const quality = finalVideo?.quality;
+  if (!quality || quality.status === "skipped") return "";
+  const measured = quality.measured || {};
+  const findings = Array.isArray(quality.findings) ? quality.findings : [];
+  const bits = [];
+  if (Number.isFinite(Number(measured.loudness_lufs))) bits.push(`${Number(measured.loudness_lufs).toFixed(1)} LUFS`);
+  if (Number.isFinite(Number(measured.true_peak_dbfs))) bits.push(`真峰 ${Number(measured.true_peak_dbfs).toFixed(1)} dBFS`);
+  const summary = bits.length ? ` · 实测 ${bits.join(" · ")}` : "";
+  const warnings = findings.filter((item) => item.severity === "warning").length;
+  const head = `<p class="assembly-quality${warnings ? " assembly-quality-warn" : ""}" role="status">文件 / 音频技术自检（不评估广告创意）：${warnings ? `${warnings} 项需要确认` : "未发现明显技术问题"}${escapeHTML(summary)}</p>`;
+  if (!findings.length) return head;
+  return `${head}<ul class="assembly-quality-issues">${findings.map((item) => `<li class="is-${escapeHTML(item.severity || "info")}">${escapeHTML(item.message)}</li>`).join("")}</ul>`;
+}
+
+function renderMarketingCreativeChecklist(project) {
+  const audioMode = project.brief?.audio_mode || "voiceover_music";
+  const audioLabel = { voiceover_music: "旁白 + 配乐", music_only: "纯配乐", silent: "明确静音" }[audioMode] || audioMode;
+  const checks = [
+    ["开场钩子", "首个镜头前几秒是否直接呈现目标用户的问题或产品动作，而不是空泛片头？"],
+    ["真实证据", "是否展示真实产品 / 操作 / 可核实依据；是否避免伪造界面或未证实承诺？"],
+    ["品牌识别", "品牌名、标识和视觉风格是否清楚一致，并在观看中留下记忆点？"],
+    ["手机可读性", "手机全屏观看时，关键界面、字幕和 CTA 是否足够大、清楚且停留足够久？"],
+    ["节奏", "各镜是否带来新信息或动作变化；是否避免重复画面、静态网页和无意义特效？"],
+    ["声音与 CTA", `声音是否符合“${audioLabel}”，且结尾只保留一个明确、可执行的下一步？`],
+  ];
+  return `<section class="continuity-card continuity-warn creative-review-checklist" aria-labelledby="creative-review-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">人工创意验收</p><h3 id="creative-review-title">技术达标不等于品牌片通过</h3></div><span>请看完成片后再记录结论</span></div>
+    <p>文件 / 音频自检不会评估品牌记忆、说服力、真实画面质量或剪辑节奏。请用手机全屏复核，并在下方人工审阅中记录“通过”或具体修改要求。</p>
+    <ul class="continuity-issues">${checks.map(([label, instruction]) => `<li><strong>${escapeHTML(label)}</strong><span>${escapeHTML(instruction)}</span></li>`).join("")}</ul>
+  </section>`;
+}
+
+function renderMarketingPublishGate(project) {
+  if (project.track !== "marketing") return "";
+  const final = project.workflow?.video?.final_video || {};
+  const readiness = project.marketing_readiness || {};
+  const checklist = readiness.publish_checklist || [];
+  const records = (project.review_records || []).filter(
+    (item) => item.target_type === "final_video" && item.decision === "approved" && item.is_current,
+  );
+  const gateBlocking = [
+    ...(readiness.blocking || []),
+    ...(final.status !== "ready" ? ["final_video_not_ready"] : []),
+  ];
+  return `<section class="marketing-publish-gate ${gateBlocking.length ? "is-blocked" : records.length ? "is-published" : "is-pending"}" aria-labelledby="marketing-publish-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">品牌推广 · 发布验收</p><h3 id="marketing-publish-title">${records.length ? "已有人工通过记录" : gateBlocking.length ? "尚未达到发布验收条件" : "等待人工验收"}</h3></div><span>${records.length ? `${records.length} 条当前版本通过记录` : "不是自动生成即已验收"}</span></div>
+    ${gateBlocking.length ? `<p>仍需处理：${gateBlocking.map((key) => escapeHTML(MARKETING_READINESS_LABELS[key] || key)).join("、")}。</p>` : ""}
+    ${checklist.length ? `<ul>${checklist.map((item) => `<li><strong>${escapeHTML(item.label)}</strong><span>${escapeHTML(item.instruction)}</span></li>`).join("")}</ul>` : ""}
+    <p>技术文件通过、SHA-256 通过或自动剪辑完成，都不等于品牌片通过；请播放成片后提交当前版本的最终视频审阅。</p>
+  </section>`;
+}
+
+function renderMarketingConcept(project) {
+  const concept = project.workflow?.video?.marketing_concept;
+  if (project.track !== "marketing" || !concept?.asset_url) return "";
+  const videoUrl = safeMediaUrl(concept.asset_url);
+  const posterUrl = concept.poster_url ? safeMediaUrl(concept.poster_url) : "";
+  return `<section class="marketing-concept-card" aria-labelledby="marketing-concept-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">本机交付 · 视觉方向样片</p><h3 id="marketing-concept-title">${escapeHTML(concept.label || "视觉方向样片")}</h3></div><span>不是供应商成片 · 不可直接发布</span></div>
+    <p>${escapeHTML(concept.note || "本机概念片，用真实品牌资料和确定性字幕验证方向；正式成片仍需供应商画面与人工验收。")}</p>
+    <video controls preload="metadata" poster="${posterUrl}" src="${videoUrl}" aria-label="AI 星火视觉方向样片"></video>
+  </section>`;
+}
+
+function shotDurationNote(shot) {
+  const video = shot.video || {};
+  const planned = Number(shot.duration_seconds);
+  const actual = Number(video.duration_seconds);
+  if (video.status !== "ready" || !Number.isFinite(actual) || actual <= 0) return "";
+  if (!Number.isFinite(planned) || planned <= 0) return "";
+  const gap = planned - actual;
+  if (gap <= 0.15) return "";
+  return `<small class="shot-help">片段 ${actual.toFixed(2)} 秒 / 计划 ${planned} 秒，还差 ${gap.toFixed(2)} 秒：需拆成更短的镜头后重新生成再合成。</small>`;
+}
+
 function renderVideoShot(shot) {
   const image = shot.image || {};
   const video = shot.video || {};
   const imageUrl = image.asset_url ? safeMediaUrl(image.asset_url) : "";
   const videoUrl = video.asset_url ? safeMediaUrl(video.asset_url) : "";
+  const reviewSheetUrl = video.review_contact_sheet_url ? safeMediaUrl(video.review_contact_sheet_url) : "";
+  const reviewSamples = Array.isArray(video.review_contact_sheet_sample_percentages)
+    ? video.review_contact_sheet_sample_percentages.map(Number).filter((value) => Number.isFinite(value) && value >= 0 && value <= 100)
+    : [];
   const imageBusy = image.status === "generating";
   const videoBusy = ["queued", "submitting", "generating"].includes(video.status);
   const videoNeedsRecovery = ["timed_out", "stalled"].includes(video.status);
-  const videoCanGenerate = !videoNeedsRecovery;
-  const imageReady = Boolean(imageUrl);
+  const videoProfile = state.config?.model_profiles?.find((item) => item.id === state.config?.defaults?.video);
+  const localComfyVideo = ["comfyui_ltx_i2v", "comfyui_wan_i2v"].includes(videoProfile?.adapter);
+  const nativeMedia = videoProfile?.adapter === "aixinghuo_grok_video";
+  const localKeyframe = String(image.asset_url || "").startsWith("/media/");
+  const keyframeApproved = image.status === "ready" && Boolean(image.approved_at) && localKeyframe;
+  const keyframeNeedsApproval = localComfyVideo && localKeyframe && ["ready", "review"].includes(image.status) && !image.approved_at;
+  const keyframeNeedsLocalImport = localComfyVideo && Boolean(imageUrl) && !localKeyframe;
+  const videoCanGenerate = !localComfyVideo || keyframeApproved;
+  const imageReady = image.status === "ready" && Boolean(imageUrl);
   const videoReady = Boolean(videoUrl);
   const imageConfigured = Boolean(state.config?.image_provider_ready);
   const videoConfigured = Boolean(state.config?.video_provider_ready || state.config?.media_provider_ready);
@@ -727,24 +976,35 @@ function renderVideoShot(shot) {
         ${image.error ? `<p class="shot-error" role="alert">${escapeHTML(image.error)}</p>` : ""}
         ${image.stale_reason ? `<small class="shot-help">${escapeHTML(image.stale_reason)}</small>` : ""}
         ${image.status !== "pending" ? `<small class="shot-help">${image.cost == null ? "费用信息未由供应商返回" : `供应商报告费用：${escapeHTML(image.cost)}`}</small>` : ""}
-        <button class="button button-subtle" type="button" data-shot-action="image" data-shot-id="${escapeHTML(shot.shot_id)}" ${imageBusy || !imageConfigured ? "disabled" : ""}>${imageBusy ? "正在生成…" : imageReady ? "重新生成关键帧" : image.status === "failed" ? "重试关键帧" : "生成关键帧"}</button>
+        ${keyframeNeedsApproval ? `<p class="shot-review-note" role="status">请先检查上方图片。确认后才会将此版本作为当前视频参考；确认动作不会自动开始视频生成。</p><button class="button button-subtle" type="button" data-shot-action="approve-image" data-shot-id="${escapeHTML(shot.shot_id)}" ${imageBusy || videoBusy ? "disabled" : ""}>确认使用此关键帧</button>` : ""}
+        ${keyframeNeedsLocalImport ? '<small class="shot-help">当前兼容的本地视频适配器不会抓取远程图片；请导入本地关键帧并人工确认。</small>' : ""}
+        ${localComfyVideo ? `<label class="shot-image-import" for="shot-image-import-${escapeHTML(shot.shot_id)}"><span>导入本机关键帧</span><input id="shot-image-import-${escapeHTML(shot.shot_id)}" type="file" accept="image/png,image/jpeg,image/webp" data-shot-image-upload="${escapeHTML(shot.shot_id)}" aria-describedby="shot-image-import-help-${escapeHTML(shot.shot_id)}" ${imageBusy || videoBusy ? "disabled" : ""} /></label><small class="shot-help" id="shot-image-import-help-${escapeHTML(shot.shot_id)}">PNG / JPEG / WebP，≤20 MiB。导入会创建新版本，旧素材保留；需检查并确认后才能用于视频。</small>` : ""}
+        <button class="button button-subtle" type="button" data-shot-action="image" data-shot-id="${escapeHTML(shot.shot_id)}" ${imageBusy || !imageConfigured ? "disabled" : ""}>${imageBusy ? "正在生成…" : image.status === "interrupted" ? "核对后重试关键帧" : imageReady ? "重新生成关键帧" : image.status === "failed" ? "重试关键帧" : "生成关键帧"}</button>
         ${renderAssetVersions(image)}
         ${!imageConfigured ? '<small class="shot-help">请先配置默认图像模型及 Key。</small>' : ""}
       </section>
       <section class="shot-asset"><h4>视频片段 <span>${escapeHTML(assetStatusLabel(video))}</span></h4>
+        ${nativeMedia ? '<small class="shot-help">Grok 原生视频：台词/旁白进入原生音轨，屏幕文字进入画面字幕；成片后仍可人工复核和局部重做。</small>' : ""}
         ${videoUrl ? `<video class="shot-video" controls preload="metadata" src="${videoUrl}" aria-label="${escapeHTML(shot.shot_id)} 镜头视频片段"></video>` : `<div class="shot-asset-empty">${videoBusy ? "视频片段生成中…" : "尚未生成视频片段"}</div>`}
+        ${reviewSheetUrl ? `<details class="video-review-sheet"><summary>多时点人工复核${reviewSamples.length ? `（${reviewSamples.map((value) => `${escapeHTML(value)}%`).join(" · ")}）` : ""}</summary><p>本机抽帧总览，仅供人工检查动作与画面连续性，不代表自动质检结论。</p><a href="${reviewSheetUrl}" target="_blank" rel="noreferrer"><img src="${reviewSheetUrl}" alt="${escapeHTML(shot.shot_id)} 视频多时点抽帧总览" loading="lazy" /></a></details>` : ""}
         ${video.error ? `<p class="shot-error" role="alert">${escapeHTML(video.error)}</p>` : ""}
         ${video.stale_reason ? `<small class="shot-help">${escapeHTML(video.stale_reason)}</small>` : ""}
         ${video.status !== "pending" ? `<small class="shot-help">${video.cost == null ? "费用信息未由供应商返回" : `供应商报告费用：${escapeHTML(video.cost)}`}</small>` : ""}
-        ${video.provider_status ? `<small class="shot-help">供应商状态：${escapeHTML(video.provider_status)}</small>` : ""}
+        ${video.provider_status ? `<small class="shot-help">供应商状态：${escapeHTML(video.provider_status)}${video.poll_count ? ` · 已查询 ${video.poll_count} 次${video.last_polled_at ? ` · 上次查询 ${new Date(video.last_polled_at).toLocaleTimeString()}` : ""}` : ""}</small>` : ""}
+        ${video.native_audio_requested ? `<small class="shot-help">原生音轨：已请求${video.status === "ready" ? (video.has_audio ? " · 成片检测到音轨" : " · 成片未检测到音轨，请人工复核") : ""}${video.native_subtitles_requested ? " · 画面字幕：已请求" : ""}</small>` : ""}
+        ${(video.quality_warnings || []).map((warning) => `<p class="quality-warning" role="status">⚠ 质检：${escapeHTML(warning)}</p>`).join("")}
         ${video.job_id ? `<small class="shot-help">本地任务：${escapeHTML(video.job_id)}</small>` : ""}
         ${video.task_id ? `<small class="shot-help">供应商任务：${escapeHTML(video.task_id)}</small>` : ""}
+        ${video.source === "local_motion" ? `<small class="shot-help">来源：${escapeHTML(video.source_label || "本机动态分镜")}${video.motion ? ` · 运镜 ${escapeHTML(video.motion)}` : ""}</small>` : ""}
+        ${shotDurationNote(shot)}
         ${renderAssetVersions(video)}
-        <button class="button button-primary" type="button" data-shot-action="video" data-shot-id="${escapeHTML(shot.shot_id)}" ${videoBusy || !videoConfigured || !videoCanGenerate ? "disabled" : ""}>${videoBusy ? video.status === "queued" ? "后台排队中…" : video.status === "submitting" ? "正在提交…" : "视频生成中…" : video.status === "interrupted" ? "核对后重试" : videoReady ? "重新生成视频片段" : video.status === "failed" ? "重试视频片段" : "生成视频片段"}</button>
+        <button class="button button-primary" type="button" data-shot-action="video" data-shot-id="${escapeHTML(shot.shot_id)}" ${videoBusy || !videoConfigured || !videoCanGenerate ? "disabled" : ""}>${videoBusy ? video.status === "queued" ? "后台排队中…" : video.status === "submitting" ? "正在提交…" : "视频生成中…" : ["failed", "interrupted", "stalled", "timed_out"].includes(video.status) ? "核对后重试" : videoReady ? "重新生成视频片段" : "生成视频片段"}</button>
         ${video.status === "queued" ? `<button class="button button-subtle" type="button" data-shot-action="cancel-video" data-shot-id="${escapeHTML(shot.shot_id)}">取消本地排队</button>` : ""}
         ${videoNeedsRecovery ? `<button class="button button-subtle" type="button" data-shot-action="resume-video" data-shot-id="${escapeHTML(shot.shot_id)}">继续查询供应商状态</button><small class="shot-help">仅恢复状态查询，不会重新提交生成任务。供应商任务 ID：${escapeHTML(video.task_id || "未知")}</small>` : ""}
+        ${["failed", "interrupted", "stalled", "timed_out"].includes(video.status) && video.task_id ? `<button class="button button-subtle" type="button" data-shot-action="reconcile-video" data-shot-id="${escapeHTML(shot.shot_id)}">核对供应商状态（不重新提交）</button>` : ""}
         ${["submitting", "generating"].includes(video.status) ? '<small class="shot-help">供应商可能已受理任务；当前不支持将此状态显示为“已取消”。</small>' : ""}
-        ${!videoConfigured ? '<small class="shot-help">请先配置默认视频模型及 Key。</small>' : ""}
+        ${!videoConfigured ? `<small class="shot-help">${localComfyVideo ? "兼容的本地视频服务尚未就绪；请检查自定义 profile 的本地地址。" : "暂未接入视频模型；请先配置可用的外部视频模型再生成镜头片段。"}</small>` : ""}
+        ${localComfyVideo && !keyframeApproved ? '<small class="shot-help">本地图生视频需要已导入本机媒体目录、经人工确认的当前关键帧。</small>' : ""}
       </section>
     </div>
     ${renderReviewPanel(state.project || {}, "clip", shot.shot_id)}
@@ -786,24 +1046,79 @@ function renderLocalAssembly(project, shots, video) {
   const clipsReady = shots.every((shot) => shot.video?.status === "ready" && !shot.video?.stale_reason && !shot.stale && shot.video?.asset_url);
   const busy = shots.some((shot) => ["queued", "submitting", "generating"].includes(shot.video?.status));
   const finalVideo = video.final_video || {};
+  const demoEvidence = project.workflow?.product_demo?.rendered_timeline || {};
+  const demoEvidenceNote = demoEvidence.asset_url
+    ? `真实产品证据 ${Number(demoEvidence.timeline_duration_seconds || 0).toFixed(1)} 秒 · ${Array.isArray(demoEvidence.steps) ? demoEvidence.steps.length : 0} 个步骤`
+      + (finalVideo.product_demo_sfx_count ? ` · ${finalVideo.product_demo_sfx_count} 个本机提示音` : " · 当前成片未含提示音")
+    : "";
+  const narration = project.workflow?.narration || {};
+  const narrationDefaults = narrationDefaultsForProject(project);
+  const narrationShots = narration.shots || {};
+  const narrationCount = Object.keys(narrationShots).length;
+  const narrationIdle = narration.status !== "ready" || !narrationCount;
+  const narrationOverflow = Array.isArray(narration.overflow) ? narration.overflow : [];
+  const narrationSkipped = Array.isArray(narration.skipped) ? narration.skipped : [];
+  const narrationNote = narrationIdle
+    ? `尚未生成旁白音轨；本机中文语音推荐 ${escapeHTML(narrationDefaults.voice)} · ${narrationDefaults.rate} 字/分，不联网、不调用模型。`
+    : `已生成 ${narrationCount} 镜旁白 · 本机语音 ${escapeHTML(narration.voice || "Tingting")} · 合成时自动混入`
+      + (narrationOverflow.length ? ` · ${narrationOverflow.length} 镜旁白长于镜头：合成时定格末帧延长画面，台词不截断` : "")
+      + (narrationSkipped.length ? ` · ${narrationSkipped.length} 镜无台词已跳过` : "");
   const finalUrl = finalVideo.asset_url ? safeMediaUrl(finalVideo.asset_url) : "";
   const brief = project.brief || {};
+  const audioMode = brief.audio_mode || "voiceover_music";
   const outputAspectRatio = brief.output_aspect_ratio || "9:16";
   const outputFrameMode = brief.output_frame_mode || "pad";
   const outputPreset = brief.output_preset || "standard";
+  const outputTransition = brief.output_transition || "cut";
+  const productDemoPlacement = video.edit_plan?.product_demo_placement || "auto";
   const scenePlan = parseScenePlan(project.workflow?.scenes?.content || "");
-  const hasSubtitleText = Boolean(scenePlan?.shots?.some((shot) => shot.voiceover?.trim() || shot.screen_text?.trim()));
+  const hasSubtitleText = Boolean(scenePlan?.shots?.some((shot) => (shot.dialogue || "").trim() || shot.voiceover?.trim() || shot.screen_text?.trim()));
+  const hasNarrationText = Boolean(scenePlan?.shots?.some((shot) => (shot.dialogue || "").trim() || shot.voiceover?.trim()));
+  const bgmSelected = Boolean(brief.bgm_id);
   const aspectOptions = [["9:16", "9:16 · 竖屏"], ["16:9", "16:9 · 横屏"], ["1:1", "1:1 · 方形"], ["4:3", "4:3"], ["3:4", "3:4"], ["2:3", "2:3"], ["3:2", "3:2"], ["21:9", "21:9 · 宽银幕"]];
   return `<section class="local-assembly-card" aria-labelledby="local-assembly-title">
     <div class="scene-plan-heading"><div><p class="section-kicker">本机后期</p><h3 id="local-assembly-title" tabindex="-1">最终 MP4 合成</h3></div><span>${clipsReady ? "素材齐备" : `${shots.filter((shot) => shot.video?.status === "ready").length} / ${shots.length} 段可用`}</span></div>
-    <p>仅读取已保存的本地镜头视频；按项目画幅统一缩放并补边或裁切，使用选定的 MP4 预设后在本机合成。不会调用视频生成供应商，也不会覆盖原片段。</p>
+    ${demoEvidenceNote ? `<p class="product-demo-evidence-note" role="status">${escapeHTML(demoEvidenceNote)}</p>` : ""}
+    <p>仅读取已保存的本地镜头视频；按项目画幅统一缩放并补边或裁切，使用选定的 MP4 预设后在本机合成。真实产品证据会按下方位置插入，视频生成供应商不会被调用，原片段也不会被覆盖。</p>
     <div class="assembly-settings-grid">
       <label for="assembly-aspect-ratio">输出画幅<select id="assembly-aspect-ratio">${aspectOptions.map(([value, label]) => `<option value="${value}" ${outputAspectRatio === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
       <label for="assembly-frame-mode">素材适配<select id="assembly-frame-mode"><option value="pad" ${outputFrameMode === "pad" ? "selected" : ""}>补边适配 · 不裁切</option><option value="crop" ${outputFrameMode === "crop" ? "selected" : ""}>裁切填满 · 可能裁边</option></select></label>
+      <label for="assembly-transition">镜头衔接<select id="assembly-transition"><option value="cut" ${outputTransition === "cut" ? "selected" : ""}>硬切 · 直接拼接</option><option value="dissolve" ${outputTransition === "dissolve" ? "selected" : ""}>叠化 · 交叉淡化</option><option value="fadeblack" ${outputTransition === "fadeblack" ? "selected" : ""}>淡黑 · 经黑场过渡</option></select></label>
+      <label class="assembly-inline-check" for="assembly-burn-subtitles"><input id="assembly-burn-subtitles" type="checkbox" ${brief.burn_subtitles === false ? "" : "checked"}> 把字幕烧进画面（关闭后画面干净，字幕仍可下载 SRT / ASS）</label>
       <label for="assembly-preset">文件预设<select id="assembly-preset"><option value="compact" ${outputPreset === "compact" ? "selected" : ""}>紧凑 · 720p 上限</option><option value="standard" ${outputPreset === "standard" ? "selected" : ""}>标准 · 1080p 上限</option><option value="quality" ${outputPreset === "quality" ? "selected" : ""}>高质量 · 1440p 上限</option></select></label>
     </div>
+    <div class="assembly-audio-grid">
+      ${project.track === "marketing" ? `<label for="assembly-audio-mode">品牌片声音方案<select id="assembly-audio-mode"><option value="voiceover_music" ${audioMode === "voiceover_music" ? "selected" : ""}>旁白 + 配乐</option><option value="music_only" ${audioMode === "music_only" ? "selected" : ""}>纯配乐</option><option value="silent" ${audioMode === "silent" ? "selected" : ""}>明确静音</option></select></label>` : ""}
+      <label for="assembly-bgm">背景音乐<select id="assembly-bgm">${bgmChoices(brief.bgm_id || "")}</select></label>
+      <label for="assembly-bgm-volume">音乐音量 <output id="assembly-bgm-volume-value">${Math.round(Number(brief.bgm_volume ?? 0.25) * 100)}%</output><input id="assembly-bgm-volume" type="range" min="0" max="100" step="5" value="${Math.round(Number(brief.bgm_volume ?? 0.25) * 100)}"></label>
+      <label class="assembly-inline-check" for="assembly-bgm-ducking"><input id="assembly-bgm-ducking" type="checkbox" ${brief.bgm_ducking === false ? "" : "checked"}> 旁白说话时自动压低音乐</label>
+      <span class="assembly-bgm-actions"><button class="button button-subtle" id="assembly-bgm-upload" type="button">导入音乐</button><input id="assembly-bgm-file" type="file" accept="audio/*" hidden><button class="button button-subtle" id="assembly-bgm-delete" type="button"${brief.bgm_id ? "" : " disabled"}>删除选中</button></span>
+    </div>
+    <div class="assembly-audio-grid">
+      <label for="assembly-sfx">环境声<select id="assembly-sfx">${sfxChoices(brief.sfx_id || "")}</select></label>
+      <label for="assembly-sfx-volume">环境声音量 <output id="assembly-sfx-volume-value">${Math.round(Number(brief.sfx_volume ?? 0.35) * 100)}%</output><input id="assembly-sfx-volume" type="range" min="0" max="100" step="5" value="${Math.round(Number(brief.sfx_volume ?? 0.35) * 100)}"></label>
+      <span class="assembly-bgm-actions"><button class="button button-subtle" id="assembly-sfx-upload" type="button">导入环境声</button><input id="assembly-sfx-file" type="file" accept="audio/*" hidden><button class="button button-subtle" id="assembly-sfx-delete" type="button"${brief.sfx_id ? "" : " disabled"}>删除选中</button></span>
+    </div>
+    ${project.track === "marketing" ? '<p class="assembly-subtitle-note">若视频模型已原生生成声音，请先试听成片，避免再叠本机 TTS；本机语音仅用于补做旁白或兼容不含原生音轨的片段。画面字幕同理，已由供应商生成时关闭“烧录字幕”，保留 SRT / ASS 便于修改。</p>' : ""}
     <div class="local-assembly-actions"><button class="button button-subtle" id="save-assembly-settings" type="button">保存合成设置</button></div>
-    ${hasSubtitleText ? `<div class="subtitle-downloads"><span>字幕文件（旁白 + 屏幕文字）</span><a class="button button-subtle" href="/api/projects/${encodeURIComponent(project.id)}/subtitles.srt">下载 SRT</a><a class="button button-subtle" href="/api/projects/${encodeURIComponent(project.id)}/subtitles.ass">下载 ASS</a></div>` : '<p class="assembly-subtitle-note">已确认镜头任务没有旁白或屏幕文字；补充后可下载字幕，合成时会自动烧录。</p>'}
+    ${project.track === "marketing" ? `<label class="product-demo-placement" for="product-demo-placement">真实产品证据位置<select id="product-demo-placement">
+      <option value="auto" ${productDemoPlacement === "auto" ? "selected" : ""}>自动：先保留开场钩子，再进入真实证据</option>
+      <option value="start" ${productDemoPlacement === "start" ? "selected" : ""}>片头：直接展示产品操作</option>
+      ${ids.map((id) => `<option value="before:${escapeHTML(id)}" ${productDemoPlacement === `before:${id}` ? "selected" : ""}>在 ${escapeHTML(id)} 之前展示证据</option>`).join("")}
+      ${ids.map((id) => `<option value="after:${escapeHTML(id)}" ${productDemoPlacement === `after:${id}` ? "selected" : ""}>在 ${escapeHTML(id)} 之后展示证据</option>`).join("")}
+    </select><small>自动模式会绕开纯片头，在问题/承诺之后插入真实录屏；显式选择会覆盖模型建议。</small></label>` : ""}
+    ${hasSubtitleText ? `<div class="subtitle-downloads"><span>字幕文件（台词 + 旁白 + 屏幕文字）</span><a class="button button-subtle" href="/api/projects/${encodeURIComponent(project.id)}/subtitles.srt">下载 SRT</a><a class="button button-subtle" href="/api/projects/${encodeURIComponent(project.id)}/subtitles.ass">下载 ASS</a></div>` : '<p class="assembly-subtitle-note">已确认镜头任务没有台词、旁白或屏幕文字；补充后可下载字幕，合成时会自动烧录。</p>'}
+    <div class="assembly-audio-grid narration-voice-grid">
+      <label for="narration-voice">旁白音色<select id="narration-voice" ${busy ? "disabled" : ""}>${narrationVoiceChoices(narration.voice)}</select></label>
+      <label for="narration-rate">语速<select id="narration-rate" ${busy ? "disabled" : ""}>${narrationRateChoices(narration.rate)}</select></label>
+      <span class="assembly-bgm-actions"><button class="button button-subtle" id="preview-narration" type="button" ${busy ? "disabled" : ""}>试听第一句</button></span>
+    </div>
+    <div class="local-assembly-actions narration-actions"><button class="button button-subtle" id="generate-narration" type="button" ${busy ? "disabled" : ""}>${narrationIdle ? "生成旁白（本机语音）" : "重新生成旁白（本机语音）"}</button><span class="narration-note" role="status">${narrationNote}</span></div>
+    <div class="local-assembly-actions contact-sheet-actions">
+      <button class="button button-subtle" id="build-contact-sheet" type="button">生成联系表</button>
+      <span class="narration-note" role="status" id="contact-sheet-note">把已就绪的关键帧拼成一张总览图，本机 FFmpeg 生成，不调用供应商。</span>
+    </div>
+    <div id="contact-sheet-preview" class="contact-sheet-preview" hidden></div>
     <ol class="render-order-list">${order.map((shotId, index) => {
       const shot = byId.get(shotId) || {};
       return `<li><span class="render-order-number">${index + 1}</span><span class="render-order-name"><strong>${escapeHTML(shotId)}</strong><small>${escapeHTML(shot.purpose || shot.visual_description || "镜头")}</small></span>
@@ -812,10 +1127,88 @@ function renderLocalAssembly(project, shots, video) {
     }).join("")}</ol>
     <div class="local-assembly-actions"><button class="button button-subtle" id="save-render-order" type="button" ${needsSave ? "" : "disabled"}>保存镜头顺序</button>
       <button class="button button-primary" id="assemble-final-video" type="button" ${!clipsReady || busy || needsSave ? "disabled" : ""}>本机合成最终 MP4</button></div>
+    ${project.track === "marketing" ? `<div class="local-assembly-actions auto-finalize-actions">
+      <button class="button button-primary" id="auto-finalize-marketing" type="button" ${!clipsReady || busy || needsSave || !bgmSelected || !hasNarrationText || audioMode !== "voiceover_music" ? "disabled" : ""}>一键生成旁白并合成</button>
+      <span class="narration-note" role="status">这是兼容补做流程，会生成额外本机旁白并合成；供应商已带声音时可能重复。${!bgmSelected ? "请先导入并选择配乐。" : ""}${!hasNarrationText ? "请先在镜头计划中填写旁白。" : ""}${audioMode !== "voiceover_music" ? "请先选择“旁白 + 配乐”声音方案。" : ""}</span>
+    </div>` : ""}
+    ${finalVideo.transition && finalVideo.transition !== "cut" ? `<p class="assembly-subtitle-note" role="status">当前成片使用${finalVideo.transition === "dissolve" ? "叠化" : "淡黑"}转场（${escapeHTML(String(finalVideo.transition_seconds || ""))} 秒）${finalVideo.transition_note ? ` · ${escapeHTML(finalVideo.transition_note)}` : ""}；总时长与字幕时间轴保持不变。</p>` : finalVideo.transition_note ? `<p class="assembly-stale-note" role="status">${escapeHTML(finalVideo.transition_note)}</p>` : ""}
     ${finalVideo.status === "stale" ? `<p class="assembly-stale-note" role="status">${escapeHTML(finalVideo.stale_reason || "镜头素材或顺序已更改，请重新合成。")}</p>` : ""}
-    ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${finalUrl}" aria-label="本地合成的最终视频"></video><p>${finalVideo.status === "ready" ? `本机合成 · ${escapeHTML(finalVideo.width || "")} × ${escapeHTML(finalVideo.height || "")} · ${escapeHTML(finalVideo.output_aspect_ratio || "")} · ${escapeHTML(finalVideo.preset || "标准")} · ${escapeHTML(finalVideo.duration_seconds || "")} 秒 · ${finalVideo.subtitles_burned ? `已烧录 ${escapeHTML(finalVideo.subtitle_cue_count || 0)} 条字幕 · ` : "未烧录字幕 · "}SHA-256 ${escapeHTML(finalVideo.sha256 || "")}` : "保留的旧版合成结果，仅供参考，当前镜头尚未重新合成。"}</p></div>` : ""}
+    ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${finalUrl}" aria-label="本地合成的最终视频"></video><p>${finalVideo.status === "ready" ? `本机合成 · ${escapeHTML(finalVideo.width || "")} × ${escapeHTML(finalVideo.height || "")} · ${escapeHTML(finalVideo.output_aspect_ratio || "")} · ${escapeHTML(finalVideo.preset || "标准")} · ${escapeHTML(finalVideo.duration_seconds || "")} 秒 · ${finalVideo.subtitles_burned ? `已烧录 ${escapeHTML(finalVideo.subtitle_cue_count || 0)} 条字幕 · ` : "未烧录字幕 · "}SHA-256 ${escapeHTML(finalVideo.sha256 || "")}` : "保留的旧版合成结果，仅供参考，当前镜头尚未重新合成。"}</p>${finalDurationNote(finalVideo, project.brief)}${narrationHoldNote(finalVideo)}${finalQualityNote(finalVideo)}${project.track === "marketing" && finalVideo.status === "ready" ? `<div class="marketing-audit-actions"><button class="button button-subtle" id="run-marketing-audit" type="button">检查当前成片</button><div id="marketing-audit-result" role="status" aria-live="polite"></div></div>` : ""}</div>` : ""}
+    ${renderMarketingConcept(project)}
+    ${finalUrl && finalVideo.status === "ready" && project.track === "marketing" ? renderMarketingPublishGate(project) : ""}
+    ${finalUrl && finalVideo.status === "ready" && project.track === "marketing" ? renderMarketingCreativeChecklist(project) : ""}
     ${renderReviewPanel(project, "final_video")}
   </section>`;
+}
+
+async function buildContactSheet() {
+  if (!state.project) return;
+  const note = document.querySelector("#contact-sheet-note");
+  const preview = document.querySelector("#contact-sheet-preview");
+  const button = document.querySelector("#build-contact-sheet");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在拼图…";
+  }
+  if (note) note.textContent = "正在用本机 FFmpeg 拼接联系表…";
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(state.project.id)}/contact-sheet`, {
+      method: "POST",
+      body: JSON.stringify({}),
+    });
+    if (note) {
+      const missing = Array.isArray(result.missing_shot_ids) ? result.missing_shot_ids.length : 0;
+      note.textContent = `已拼 ${result.tile_count} 张关键帧 · ${result.columns}×${result.rows} 网格 · ${result.width}×${result.height}`
+        + (missing ? ` · ${missing} 镜还没有关键帧` : "")
+        + (result.dropped ? ` · 超出上限未纳入 ${result.dropped} 张` : "");
+    }
+    if (preview) {
+      const url = safeMediaUrl(result.asset_url);
+      preview.hidden = false;
+      preview.innerHTML = `<img src="${url}" alt="镜头联系表：${result.tile_count} 张关键帧" loading="lazy">`
+        + `<a class="button button-subtle" href="${url}" download="contact-sheet.png">下载联系表</a>`;
+    }
+  } catch (error) {
+    if (note) note.textContent = error.message;
+    if (preview) preview.hidden = true;
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = "生成联系表";
+    }
+  }
+}
+
+function renderMarketingAuditResult(audit) {
+  const findings = Array.isArray(audit.findings) ? audit.findings : [];
+  const labels = { blocked: "阻断", review: "需复核", ready: "未发现阻断项" };
+  return `<div class="marketing-audit-result is-${escapeHTML(audit.status || "review")}">
+    <strong>${escapeHTML(labels[audit.status] || audit.status || "检查完成")} · ${escapeHTML(audit.score ?? "—")} 分</strong>
+    ${findings.length ? `<ul>${findings.map((item) => `<li class="${item.severity === "error" ? "is-error" : "is-warning"}"><b>${escapeHTML(item.title || item.code)}</b><span>${escapeHTML(item.message || "")}</span></li>`).join("")}</ul>` : "<p>容器、分辨率、音轨、时长与黑场未发现阻断项。</p>"}
+    <p>${escapeHTML(audit.disclaimer || "自动检查不判断创意质量、产品界面可读性或事实真实性，仍需人工看成片。")}</p>
+  </div>`;
+}
+
+async function runMarketingAudit() {
+  const button = document.querySelector("#run-marketing-audit");
+  const result = document.querySelector("#marketing-audit-result");
+  const finalVideo = state.project?.workflow?.video?.final_video || {};
+  if (!button || !result || !finalVideo.asset_url) return;
+  button.disabled = true;
+  result.innerHTML = "<p>正在检查当前成片…</p>";
+  try {
+    const response = await api(`/api/projects/${encodeURIComponent(state.project.id)}/marketing-audit`, {
+      method: "POST",
+      body: JSON.stringify({ media_url: finalVideo.asset_url }),
+    });
+    const audit = response.workflow?.marketing_audit || {};
+    state.project = response;
+    result.innerHTML = renderMarketingAuditResult(audit);
+  } catch (error) {
+    result.innerHTML = `<p class="is-error">${escapeHTML(error.message)}</p>`;
+  } finally {
+    button.disabled = false;
+  }
 }
 
 function renderVideoStage(project) {
@@ -830,8 +1223,18 @@ function renderVideoStage(project) {
   const completed = shots.filter((shot) => shot.video?.status === "ready" && shot.video?.asset_url).length;
   return `<div class="video-production"><section class="edit-plan-card"><div class="scene-plan-heading"><div><p class="section-kicker">AI 剪辑方案</p><h3>镜头片段顺序与声音方向</h3></div><span>${completed} / ${shots.length} 段已生成</span></div>
     ${renderEditPlan(video.edit_plan || {}) || '<p class="record-output-empty">暂无剪辑说明。</p>'}<p class="video-no-merge-note">可在下方调整最终顺序，并使用本机 FFmpeg 合成；供应商仍只负责生成逐镜片段。</p></section>
+    ${renderGenerationPreflight(video.generation_preflight)}
+    ${renderContinuityReport(project.workflow?.scenes?.continuity_report)}
     ${renderKeyframeContactSheet(shots)}
     ${renderLocalAssembly(project, shots, video)}<div class="production-shot-list">${shots.map(renderVideoShot).join("")}</div></div>`;
+}
+
+function renderGenerationPreflight(preflight) {
+  if (!preflight) return "";
+  const waste = Number(preflight.waste_seconds) || 0;
+  const ratio = Number(preflight.waste_ratio) || 0;
+  if (waste < 2 || ratio < 0.25) return "";
+  return `<p class="preflight-note" role="status">付费预检：${preflight.shots} 镜按模型最低 ${preflight.floor_seconds} 秒生成，共 ${preflight.billed_seconds} 秒；成片计划 ${preflight.planned_seconds} 秒，约 ${preflight.waste_seconds} 秒（${Math.round(ratio * 100)}%）会被裁掉。减少镜数或抬高单镜时长更省。</p>`;
 }
 
 async function saveShotAssetAssignments(shotId) {
@@ -862,24 +1265,294 @@ async function saveRenderOrder() {
   }
 }
 
-async function saveAssemblySettings() {
+function narrationDefaultsForProject(project = state.project) {
+  const marketing = project?.track === "marketing";
+  return {
+    voice: marketing
+      ? narrationVoiceMeta?.marketing_default_voice || "Meijia"
+      : narrationVoiceMeta?.default_voice || "Tingting",
+    rate: Number(marketing
+      ? narrationVoiceMeta?.marketing_default_rate || 170
+      : narrationVoiceMeta?.default_rate || 180),
+  };
+}
+
+function narrationVoiceChoices(current) {
+  const presets = narrationVoiceMeta?.presets?.length
+    ? narrationVoiceMeta.presets
+    : NARRATION_VOICE_FALLBACKS.map(([voice, label]) => ({ voice, label, available: true }));
+  const value = current || narrationDefaultsForProject().voice || presets[0].voice;
+  const options = presets.map((preset) => `<option value="${escapeHTML(preset.voice)}" ${preset.voice === value ? "selected" : ""}${preset.available === false ? " disabled" : ""}>${escapeHTML(preset.label || preset.voice)}${preset.available === false ? " · 本机未安装" : ""}</option>`);
+  if (!presets.some((preset) => preset.voice === value)) {
+    options.unshift(`<option value="${escapeHTML(value)}" selected>${escapeHTML(value)}</option>`);
+  }
+  return options.join("");
+}
+
+function narrationRateChoices(current) {
+  const defaults = narrationDefaultsForProject();
+  const value = Number(current) || defaults.rate;
+  const rates = [120, 150, 180, 210, 240, 270];
+  if (!rates.includes(value)) rates.push(value);
+  rates.sort((a, b) => a - b);
+  return rates.map((rate) => `<option value="${rate}" ${rate === value ? "selected" : ""}>${rate} 字/分${rate === defaults.rate ? " · 推荐" : rate < defaults.rate ? " · 偏慢" : " · 偏快"}</option>`).join("");
+}
+
+function sfxChoices(current) {
+  const tracks = Array.isArray(sfxTrackList) ? sfxTrackList : [];
+  const value = current || "";
+  const head = `<option value="" ${value ? "" : "selected"}>不使用环境声</option>`;
+  const orphan = value && !tracks.some((track) => track.id === value)
+    ? `<option value="${escapeHTML(value)}" selected>已失效的环境声（请重新选择）</option>`
+    : "";
+  const body = tracks.map((track) => `<option value="${escapeHTML(track.id)}" ${track.id === value ? "selected" : ""}>${escapeHTML(track.name)} · ${escapeHTML(String(Math.round(Number(track.duration_seconds) || 0)))} 秒</option>`);
+  return head + orphan + body.join("");
+}
+
+function bgmChoices(current) {
+  const tracks = Array.isArray(bgmTrackList) ? bgmTrackList : [];
+  const value = current || "";
+  const head = `<option value="" ${value ? "" : "selected"}>不使用背景音乐</option>`;
+  const orphan = value && !tracks.some((track) => track.id === value)
+    ? `<option value="${escapeHTML(value)}" selected>已失效的音乐（请重新选择）</option>`
+    : "";
+  const body = tracks.map((track) => `<option value="${escapeHTML(track.id)}" ${track.id === value ? "selected" : ""}>${escapeHTML(track.name)} · ${escapeHTML(String(Math.round(Number(track.duration_seconds) || 0)))} 秒</option>`);
+  return head + orphan + body.join("");
+}
+
+function firstVoiceoverLine() {
+  const plan = parseScenePlan(state.project?.workflow?.scenes?.content || "");
+  const shot = (plan?.shots || []).find((item) => (item.voiceover || "").trim());
+  return shot ? shot.voiceover.trim() : "";
+}
+
+async function ensureNarrationVoices() {
+  if (narrationVoiceMeta) return narrationVoiceMeta;
+  try {
+    narrationVoiceMeta = await api("/api/narration/voices");
+  } catch {
+    narrationVoiceMeta = { presets: [], default_voice: "Tingting", default_rate: 180 };
+  }
+  return narrationVoiceMeta;
+}
+
+async function ensureBgmTracks() {
+  if (bgmTrackList) return bgmTrackList;
+  try {
+    const payload = await api("/api/audio/bgm");
+    bgmTrackList = Array.isArray(payload?.tracks) ? payload.tracks : [];
+  } catch {
+    bgmTrackList = [];
+  }
+  return bgmTrackList;
+}
+
+async function ensureSfxTracks() {
+  if (sfxTrackList) return sfxTrackList;
+  try {
+    const payload = await api("/api/audio/sfx");
+    sfxTrackList = Array.isArray(payload?.tracks) ? payload.tracks : [];
+  } catch {
+    sfxTrackList = [];
+  }
+  return sfxTrackList;
+}
+
+async function fillAudioSelects() {
+  const voiceSelect = workspace.querySelector("#narration-voice");
+  const bgmSelect = workspace.querySelector("#assembly-bgm");
+  const sfxSelect = workspace.querySelector("#assembly-sfx");
+  if (!voiceSelect && !bgmSelect && !sfxSelect) return;
+  await Promise.all([ensureNarrationVoices(), ensureBgmTracks(), ensureSfxTracks()]);
+  if (voiceSelect?.isConnected && narrationVoiceMeta) {
+    voiceSelect.innerHTML = narrationVoiceChoices(voiceSelect.value);
+  }
+  if (bgmSelect?.isConnected) {
+    bgmSelect.innerHTML = bgmChoices(bgmSelect.value || state.project?.brief?.bgm_id || "");
+  }
+  if (sfxSelect?.isConnected) {
+    sfxSelect.innerHTML = sfxChoices(sfxSelect.value || state.project?.brief?.sfx_id || "");
+  }
+}
+
+async function previewNarrationVoice() {
   if (!state.project) return;
-  const payload = {
+  const text = firstVoiceoverLine();
+  if (!text) {
+    showNotice("这个项目还没有旁白台词；先在场景任务里写台词再试听。", true);
+    return;
+  }
+  const voice = workspace.querySelector("#narration-voice")?.value || undefined;
+  const rate = Number(workspace.querySelector("#narration-rate")?.value) || undefined;
+  const button = workspace.querySelector("#preview-narration");
+  if (button) { button.disabled = true; button.textContent = "正在合成试听…"; }
+  try {
+    const result = await api("/api/narration/preview", { method: "POST", body: JSON.stringify({ text, voice, rate }) });
+    const audio = new Audio(result.asset_url);
+    audio.play().catch(() => {});
+    showNotice(`试听已生成：${result.voice} · ${result.rate} 字/分 · ${result.duration_seconds} 秒。`, false);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (button?.isConnected) { button.disabled = false; button.textContent = "试听第一句"; }
+  }
+}
+
+async function uploadBgmTrack(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const button = workspace.querySelector("#assembly-bgm-upload");
+  if (button) { button.disabled = true; button.textContent = "正在导入…"; }
+  showNotice("正在导入背景音乐…", false);
+  try {
+    const formData = new FormData();
+    formData.append("file", file);
+    const response = await fetch("/api/audio/bgm", { method: "POST", body: formData });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `导入失败（${response.status}）`);
+    bgmTrackList = null;
+    await ensureBgmTracks();
+    showNotice(`已导入《${payload.name || file.name}》（${Math.round(Number(payload.duration_seconds) || 0)} 秒）：选中后保存合成设置，下次合成即混入。`, false);
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (input) input.value = "";
+    if (button?.isConnected) { button.disabled = false; button.textContent = "导入音乐"; }
+  }
+}
+
+async function deleteSelectedBgmTrack() {
+  const id = workspace.querySelector("#assembly-bgm")?.value || "";
+  if (!id) {
+    showNotice("先在列表里选中一首背景音乐再删除。", true);
+    return;
+  }
+  const confirmed = await confirmInApp({
+    title: "删除这首背景音乐？",
+    message: "只删除本机音乐库里的这个文件；已经合成好的成片不受影响。",
+    confirmLabel: "删除",
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/audio/bgm/${encodeURIComponent(id)}`, { method: "DELETE" });
+    bgmTrackList = null;
+    await ensureBgmTracks();
+    showNotice("已从音乐库删除。", false);
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+async function uploadSfxTrack(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const button = workspace.querySelector("#assembly-sfx-upload");
+  if (button) { button.disabled = true; button.textContent = "正在导入…"; }
+  showNotice("正在导入环境声…", false);
+  try {
+    const formData = new FormData();
+    formData.append("file", file);
+    const response = await fetch("/api/audio/sfx", { method: "POST", body: formData });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `导入失败（${response.status}）`);
+    sfxTrackList = null;
+    await ensureSfxTracks();
+    showNotice(`已导入《${payload.name || file.name}》（${Math.round(Number(payload.duration_seconds) || 0)} 秒）：选中后保存合成设置，下次合成即铺入。`, false);
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (input) input.value = "";
+    if (button?.isConnected) { button.disabled = false; button.textContent = "导入环境声"; }
+  }
+}
+
+async function deleteSelectedSfxTrack() {
+  const id = workspace.querySelector("#assembly-sfx")?.value || "";
+  if (!id) {
+    showNotice("先在列表里选中一个环境声再删除。", true);
+    return;
+  }
+  const confirmed = await confirmInApp({
+    title: "删除这个环境声？",
+    message: "只删除本机环境声库里的这个文件；已经合成好的成片不受影响。",
+    confirmLabel: "删除",
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/audio/sfx/${encodeURIComponent(id)}`, { method: "DELETE" });
+    sfxTrackList = null;
+    await ensureSfxTracks();
+    showNotice("已从环境声库删除。", false);
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+function assemblySettingsPayload() {
+  return {
     output_aspect_ratio: workspace.querySelector("#assembly-aspect-ratio")?.value || "9:16",
     output_frame_mode: workspace.querySelector("#assembly-frame-mode")?.value || "pad",
     output_preset: workspace.querySelector("#assembly-preset")?.value || "standard",
+    output_transition: workspace.querySelector("#assembly-transition")?.value || "cut",
+    bgm_id: workspace.querySelector("#assembly-bgm")?.value || null,
+    bgm_volume: Number(workspace.querySelector("#assembly-bgm-volume")?.value ?? 25) / 100,
+    audio_mode: workspace.querySelector("#assembly-audio-mode")?.value || null,
+    bgm_ducking: Boolean(workspace.querySelector("#assembly-bgm-ducking")?.checked),
+    sfx_id: workspace.querySelector("#assembly-sfx")?.value || null,
+    sfx_volume: Number(workspace.querySelector("#assembly-sfx-volume")?.value ?? 35) / 100,
+    burn_subtitles: workspace.querySelector("#assembly-burn-subtitles")?.checked !== false,
+    product_demo_placement: workspace.querySelector("#product-demo-placement")?.value || "auto",
   };
+}
+
+async function saveAssemblySettings() {
+  if (!state.project) return;
+  const payload = assemblySettingsPayload();
   const button = workspace.querySelector("#save-assembly-settings");
   if (button) { button.disabled = true; button.textContent = "正在保存…"; }
   try {
     state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/assembly-settings`, {
       method: "PUT", body: JSON.stringify(payload),
     });
-    showNotice("本地合成画幅、补边 / 裁切方式和文件预设已保存；已有成片如受影响会标记为过期。", false);
+    showNotice("合成设置已保存（画幅、适配方式、文件预设、转场、声音方案、字幕烧录、背景音乐与环境声）。声音方案同步到脚本生成与质检；实际音轨由旁白、背景音乐和环境声设置决定。", false);
     renderProject();
   } catch (error) {
     showNotice(error.message, true);
     if (button?.isConnected) { button.disabled = false; button.textContent = "保存合成设置"; }
+  }
+}
+
+async function autoFinalizeMarketingVideo() {
+  if (!state.project) return;
+  const confirmed = await confirmInApp({
+    title: "一键生成旁白并合成品牌片？",
+    message: "保存当前设置后，使用 macOS 本机语音朗读逐镜旁白、混入已选配乐，并在本机用 FFmpeg 生成一个新 MP4。不会调用音视频模型、覆盖镜头素材或删除旧成片。",
+    confirmLabel: "开始本机处理",
+  });
+  if (!confirmed) return;
+  const projectId = state.project.id;
+  const button = workspace.querySelector("#auto-finalize-marketing");
+  if (button) { button.disabled = true; button.textContent = "正在生成旁白并合成…"; }
+  showNotice("正在本机生成旁白并混音合成；旧成片与原始镜头会保留。", false);
+  try {
+    const payload = {
+      ...assemblySettingsPayload(),
+      voice: workspace.querySelector("#narration-voice")?.value || undefined,
+      rate: Number(workspace.querySelector("#narration-rate")?.value) || undefined,
+    };
+    state.project = await api(`/api/projects/${encodeURIComponent(projectId)}/marketing-finalize`, {
+      method: "POST", body: JSON.stringify(payload),
+    });
+    await refreshProjects();
+    showNotice("旁白与已选配乐已在本机合成完成；请试听并人工复核创意与声音效果。", false);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (state.project?.id === projectId) renderProject();
   }
 }
 
@@ -899,6 +1572,33 @@ async function assembleFinalVideo() {
     state.project = await api(`/api/projects/${encodeURIComponent(projectId)}/assemble`, { method: "POST" });
     await refreshProjects();
     showNotice("本机合成完成。最终 MP4 已保存为新的本地媒体文件，仍需人工审核。", false);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (state.project?.id === projectId) renderProject();
+  }
+}
+
+async function generateNarrationAudio() {
+  if (!state.project) return;
+  const confirmed = await confirmInApp({
+    title: "用本机语音生成旁白？",
+    message: "读取每镜旁白台词，调用 macOS 本机 say 合成语音并保存为本地音频；不联网、不调用模型，也不修改镜头片段。",
+    confirmLabel: "开始生成旁白",
+  });
+  if (!confirmed) return;
+  const projectId = state.project.id;
+  const button = workspace.querySelector("#generate-narration");
+  if (button) { button.disabled = true; button.textContent = "正在生成旁白…"; }
+  showNotice("正在用本机语音合成旁白…", false);
+  try {
+    const voice = workspace.querySelector("#narration-voice")?.value || undefined;
+    const rate = Number(workspace.querySelector("#narration-rate")?.value) || undefined;
+    state.project = await api(`/api/projects/${encodeURIComponent(projectId)}/narration`, {
+      method: "POST", body: JSON.stringify({ voice, rate }),
+    });
+    await refreshProjects();
+    showNotice("旁白已生成；重新合成即可把旁白混入成片。", false);
   } catch (error) {
     showNotice(error.message, true);
   } finally {
@@ -963,6 +1663,8 @@ function normalizeCanvasCards(cards) {
 
 function openStoryboardCanvas() {
   if (!state.project || state.project.mode !== "workflow") return;
+  state.canvasReturnMode = state.viewMode === "production-canvas" ? "production-canvas" : "workflow";
+  state.canvasReturnStage = state.viewStage || state.project.active_stage;
   const board = state.project.storyboard_canvas || {};
   state.canvasProjectId = state.project.id;
   state.canvasDraft = normalizeCanvasCards(board.cards);
@@ -983,7 +1685,8 @@ function renderStoryboardCanvas() {
   const viewToggle = document.querySelector("#view-toggle");
   viewToggle.hidden = false;
   viewToggle.disabled = false;
-  viewToggle.textContent = "返回创作流程";
+  const canvasBackLabel = state.canvasReturnMode === "production-canvas" ? "返回2D制作预演" : "返回创作流程";
+  viewToggle.textContent = canvasBackLabel;
   document.querySelector("#top-title").textContent = `镜头画布 · ${project.title}`;
   syncModelControl();
 
@@ -1026,11 +1729,12 @@ function renderStoryboardCanvas() {
   workspace.innerHTML = `<section class="storyboard-canvas-screen" aria-labelledby="canvas-title">
     <header class="canvas-page-heading"><div><p class="section-kicker">手工制作 · 本地保存 · 不调用模型</p><h1 id="canvas-title">镜头画布</h1>
       <p>直接拆镜、写画面和对白，再用上移 / 下移调整顺序。内容保存到当前项目，可导出 Markdown 交接；不请求文本、图片或视频生成服务。</p></div>
-      <div class="canvas-page-actions"><button class="button button-subtle" type="button" data-open-production-canvas>制作总览</button>
+      <div class="canvas-page-actions"><button class="button button-subtle" type="button" data-canvas-back>${escapeHTML(canvasBackLabel)}</button>
+        <button class="button button-subtle" type="button" data-open-production-canvas>制作总览</button>
         <button class="button button-subtle" id="export-canvas-markdown" type="button" ${cards.length ? "" : "disabled"}>下载分镜 Markdown</button>
         <button class="button button-primary" id="add-canvas-shot" type="button" ${cards.length >= 24 ? "disabled" : ""}>＋ 添加镜头</button></div>
     </header>
-    <div class="canvas-summary" aria-label="画布统计"><span><strong id="canvas-shot-count">${cards.length}</strong> / 24 个镜头</span><span>预计总时长 <strong id="canvas-total-duration">${totalDuration}</strong> 秒</span><span>推荐片段长度 4–12 秒</span></div>
+    <div class="canvas-summary" aria-label="画布统计"><span><strong id="canvas-shot-count">${cards.length}</strong> / 24 个镜头</span><span>预计总时长 <strong id="canvas-total-duration">${totalDuration}</strong> 秒</span><span>单镜计划时长 1–12 秒</span></div>
     <div class="canvas-save-row"><p id="canvas-save-status" role="status" aria-live="polite">${state.canvasSaveError ? escapeHTML(state.canvasSaveError) : state.canvasSavedRevision === state.canvasRevision ? "已保存到当前项目" : "有未保存的修改"}</p>
       <div class="canvas-save-actions"><button class="button button-subtle" id="canvas-retry-save" type="button" hidden>重试保存</button>
         <button class="button button-subtle" id="canvas-load-server" type="button" hidden>载入服务器版本</button>
@@ -1259,6 +1963,7 @@ function bindStoryboardCanvasEvents() {
       if (!Number.isInteger(index) || !state.canvasDraft[index]) return;
       const action = button.dataset.canvasAction;
       const card = state.canvasDraft[index];
+      let focusIndex = index;
       if (action === "remove") {
         const confirmed = await confirmInApp({
           title: `删除镜头 ${card.shot_id}？`,
@@ -1267,14 +1972,15 @@ function bindStoryboardCanvasEvents() {
         });
         if (!confirmed) return;
         state.canvasDraft.splice(index, 1);
+        focusIndex = Math.min(index, state.canvasDraft.length - 1);
       } else {
         const next = index + (action === "up" ? -1 : 1);
         if (next < 0 || next >= state.canvasDraft.length) return;
         [state.canvasDraft[index], state.canvasDraft[next]] = [state.canvasDraft[next], state.canvasDraft[index]];
+        focusIndex = next;
       }
       markCanvasDirty();
       renderStoryboardCanvas();
-      const focusIndex = Math.min(index, state.canvasDraft.length - 1);
       if (focusIndex >= 0) workspace.querySelector(`[data-canvas-card][data-card-index="${focusIndex}"] input[data-canvas-field="shot_id"]`)?.focus();
     });
   });
@@ -1287,12 +1993,25 @@ function bindStoryboardCanvasEvents() {
     workspace.querySelector(`[data-canvas-card][data-card-index="${state.canvasDraft.length - 1}"] input[data-canvas-field="title"]`)?.focus();
   };
   workspace.querySelectorAll("#add-canvas-shot, [data-canvas-empty-add]").forEach((button) => button.addEventListener("click", addCard));
+  workspace.querySelector("[data-canvas-back]")?.addEventListener("click", returnFromStoryboardCanvas);
   workspace.querySelector("[data-open-production-canvas]")?.addEventListener("click", openProductionCanvas);
   workspace.querySelector("#export-canvas-markdown")?.addEventListener("click", downloadStoryboardCanvas);
   workspace.querySelector("#canvas-save-now")?.addEventListener("click", saveStoryboardCanvas);
   workspace.querySelector("#canvas-retry-save")?.addEventListener("click", saveStoryboardCanvas);
   workspace.querySelector("#canvas-load-server")?.addEventListener("click", () => resolveCanvasConflict("load"));
   workspace.querySelector("#canvas-overwrite-server")?.addEventListener("click", () => resolveCanvasConflict("overwrite"));
+}
+
+async function returnFromStoryboardCanvas() {
+  if (!(await saveStoryboardCanvas()) && canvasIsDirty()) return false;
+  if (state.canvasReturnMode === "production-canvas") {
+    renderProductionCanvas(state.project);
+    return true;
+  }
+  state.viewStage = state.canvasReturnStage || state.project?.active_stage;
+  renderProject();
+  workspace.querySelector("#stage-title")?.focus();
+  return true;
 }
 
 function updateCanvasTotals() {
@@ -1418,6 +2137,7 @@ function renderProductionCanvas(project) {
       const stageId = button.dataset.productionStage;
       const stageIndex = state.config.stages.findIndex((stage) => stage.id === stageId);
       if (stageIndex < 0 || stageIndex > activeIndex) return;
+      state.returnToProductionCanvasProjectId = project.id;
       state.viewStage = stageId;
       renderProject();
       const focus = button.dataset.productionFocus;
@@ -1448,6 +2168,253 @@ async function openProductionCanvas() {
     if (!discard) return;
   }
   renderProductionCanvas(state.project);
+}
+
+function renderProjectBrandKitControl(project) {
+  if (project.track !== "marketing") return "";
+  const snapshot = project.brand_kit_snapshot || null;
+  const currentId = project.brand_kit_id || "";
+  const options = (state.brandKits || []).filter((kit) => !kit.archived || kit.id === currentId);
+  const confirmedFacts = Array.isArray(snapshot?.facts)
+    ? snapshot.facts.filter((fact) => fact.confirmed_by_user).length
+    : 0;
+  const logoUrl = snapshot?.logo_asset?.asset_url ? safeMediaUrl(snapshot.logo_asset.asset_url) : "";
+  const websiteUrl = snapshot?.website_url ? safeMarkdownHref(snapshot.website_url) : "";
+  return `<section class="project-brand-kit-card" aria-label="项目品牌资料包">
+    <div class="project-brand-kit-summary"><strong>品牌资料快照</strong><p>${snapshot
+      ? `${escapeHTML(snapshot.name || "未命名品牌")} · v${escapeHTML(snapshot.version || 1)} · ${confirmedFacts} 条用户确认事实`
+      : "当前未关联品牌资料包。"}</p>${websiteUrl ? `<a href="${escapeHTML(websiteUrl)}" target="_blank" rel="noopener noreferrer">打开官网</a>` : ""}
+      ${logoUrl ? `<img src="${logoUrl}" alt="${escapeHTML(snapshot.name || "品牌")} Logo 参考" loading="lazy">` : ""}</div>
+    <label for="project-brand-kit-select">选择资料包<select id="project-brand-kit-select" aria-describedby="project-brand-kit-help">
+      <option value="">不关联</option>${options.map((kit) => `<option value="${escapeHTML(kit.id)}" ${kit.id === currentId ? "selected" : ""} ${kit.archived ? "disabled" : ""}>${escapeHTML(kit.name)} · v${escapeHTML(kit.version)}${kit.archived ? "（已归档）" : ""}</option>`).join("")}
+    </select></label>
+    <button class="button button-subtle" id="apply-project-brand-kit" type="button" ${currentId || options.length ? "" : "disabled"}>应用当前版本</button>
+    <p id="project-brand-kit-help" class="form-note">保存后项目固定使用该版本快照；资料包后续编辑不会自动改写项目。Logo 仅作参考，不会自动合成或上传到媒体供应商。</p>
+  </section>`;
+}
+
+const MARKETING_READINESS_LABELS = {
+  missing_brand_kit: "关联品牌资料包",
+  missing_facts: "填写已核实产品事实",
+  invalid_duration: "设置有效目标时长",
+  missing_product: "填写产品 / 服务名称",
+  missing_audience: "填写目标受众",
+  missing_demo: "补充真实演示素材",
+  missing_cta: "设置单一 CTA",
+  final_video_not_ready: "完成最终视频",
+};
+
+function renderMarketingReadiness(project) {
+  const readiness = project.marketing_readiness;
+  if (project.track !== "marketing" || !readiness) return "";
+  const blocking = readiness.blocking || [];
+  const warning = readiness.warning || [];
+  const chip = (key, type) => `<li class="${type}"><span>${type === "blocking" ? "必须补齐" : "建议补齐"}</span><strong>${escapeHTML(MARKETING_READINESS_LABELS[key] || key)}</strong></li>`;
+  return `<section class="marketing-readiness ${blocking.length ? "is-blocked" : "is-ready"}" aria-labelledby="marketing-readiness-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">品牌推广 · 开工检查</p><h3 id="marketing-readiness-title">${blocking.length ? "还不能开始付费生成" : "可以开始逐镜制作"}</h3></div><span>${blocking.length ? `${blocking.length} 项必须补齐` : warning.length ? `${warning.length} 项建议复核` : "关键资料齐备"}</span></div>
+    ${blocking.length || warning.length ? `<ul>${blocking.map((key) => chip(key, "blocking")).join("")}${warning.map((key) => chip(key, "warning")).join("")}</ul>` : "<p>品牌资料、已核实事实、演示依据和发布动作已经形成可追溯的项目快照。</p>"}
+    ${blocking.length ? "<p>补齐后仍会先经过脚本、分镜和镜头任务人工确认；系统不会因为这些字段存在就自动调用供应商。</p>" : ""}
+  </section>`;
+}
+
+function renderProductDemoEditor(project) {
+  if (project.track !== "marketing" || project.mode !== "workflow") return "";
+  const demo = project.workflow?.product_demo;
+  const sourceUrl = demo?.source_url ? safeMediaUrl(demo.source_url) : "";
+  const rendered = demo?.rendered_timeline;
+  const renderedUrl = rendered?.asset_url ? safeMediaUrl(rendered.asset_url) : "";
+  const steps = Array.isArray(demo?.steps) ? demo.steps : [];
+  const sourceAudit = demo?.source_audit || rendered?.source_audit;
+  return `<section class="marketing-readiness product-demo-editor" aria-labelledby="product-demo-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">品牌能力证据</p><h3 id="product-demo-title">真实产品操作序列</h3></div><span>${demo ? `v${escapeHTML(demo.version || 1)} · ${escapeHTML(Number(demo.duration_seconds || 0).toFixed(1))} 秒` : "尚未登记"}</span></div>
+    <p>上传一段真实产品录屏，并为每次操作标注时间。产品证据只使用这里登记的真实界面；生成模型只负责氛围补镜。</p>
+    ${sourceUrl ? `<video class="product-demo-video" controls preload="metadata" src="${sourceUrl}" aria-label="真实产品操作录屏"></video>` : ""}
+    ${sourceAudit ? `<div class="product-demo-audit is-${escapeHTML(sourceAudit.status || "review")}"><strong>录屏体检 · ${sourceAudit.status === "ready" ? "未发现明显问题" : sourceAudit.status === "blocked" ? "需要处理" : "建议复核"} · ${escapeHTML(sourceAudit.score ?? "—")} 分</strong>${Array.isArray(sourceAudit.findings) && sourceAudit.findings.length ? `<ul>${sourceAudit.findings.map((item) => `<li><b>${escapeHTML(item.title || item.code)}</b><span>${escapeHTML(item.message || "")}</span></li>`).join("")}</ul>` : "<p>分辨率、步骤时长和画面暗场未发现明显问题。</p>"}<small>${escapeHTML(sourceAudit.note || "录制质量过去后，才会进入真实产品证据渲染。")}</small></div>` : ""}
+    ${renderedUrl ? `<div class="product-demo-rendered"><div class="scene-plan-heading"><div><p class="section-kicker">已生成的真实产品证据</p><h4>操作步骤片段</h4></div><span>${escapeHTML(Number(rendered.timeline_duration_seconds || 0).toFixed(1))} 秒 · 720p</span></div><video class="product-demo-video" controls preload="metadata" src="${renderedUrl}" aria-label="已生成的真实产品操作片段"></video><p>这段素材来自真实录屏，不经过生成模型；下一步会进入最终成片时间线。</p></div>` : ""}
+    ${steps.length ? `<ol class="product-demo-steps">${steps.map((step) => `<li><strong>${escapeHTML(step.label)}</strong><span>${escapeHTML(Number(step.start_seconds).toFixed(1))}–${escapeHTML(Number(step.end_seconds).toFixed(1))} 秒</span>${step.focus ? `<small>聚焦 ${Math.round(step.focus.width * 100)}% × ${Math.round(step.focus.height * 100)}% · 入场推近</small>` : "<small>宽画面 · 操作区域越明确，观感越好</small>"}<small class="product-demo-motion-note">本机渲染会加入点击波纹；声音方案不是静音时还会加提示音。</small></li>`).join("")}</ol>` : "<p>还没有操作步骤。至少登记“打开页面、选择、编辑、提交、成功响应”中的一段。</p>"}
+    <details class="product-demo-upload"><summary>${demo ? "替换或编辑产品演示" : "登记产品演示"}</summary>
+      <label class="button button-subtle" for="product-demo-file">选择录屏文件</label><input id="product-demo-file" type="file" accept="video/mp4,video/webm,video/quicktime" hidden>
+      <label for="product-demo-step">操作名称<input id="product-demo-step" maxlength="120" placeholder="选择一个模型并复制 API Key"></label>
+      <div class="form-row"><label for="product-demo-start">开始秒<input id="product-demo-start" type="number" min="0" step="0.1" value="0"></label><label for="product-demo-end">结束秒<input id="product-demo-end" type="number" min="0.1" step="0.1" value="3"></label></div>
+      <details class="product-demo-focus-editor"><summary>设置这一步的聚焦区域（可选）</summary><p>用画面比例定位操作控件。留空则保持宽画面；填写后会先展示上下文，再平滑推近该区域。</p>
+        <div class="form-row"><label for="product-demo-focus-x">左侧 X<input id="product-demo-focus-x" type="number" min="0" max="0.99" step="0.01" placeholder="0.20"></label><label for="product-demo-focus-y">顶部 Y<input id="product-demo-focus-y" type="number" min="0" max="0.99" step="0.01" placeholder="0.20"></label></div>
+        <div class="form-row"><label for="product-demo-focus-width">宽度<input id="product-demo-focus-width" type="number" min="0.05" max="1" step="0.01" placeholder="0.50"></label><label for="product-demo-focus-height">高度<input id="product-demo-focus-height" type="number" min="0.05" max="1" step="0.01" placeholder="0.35"></label></div>
+      </details>
+      <button id="product-demo-add-step" class="button button-subtle" type="button">添加操作步骤</button>
+      <div id="product-demo-pending" class="product-demo-pending">尚未选择录屏。</div>
+      <button id="product-demo-save" class="button button-primary" type="button" disabled>保存真实产品序列</button>
+      <button id="product-demo-audit" class="button button-subtle" type="button" ${demo?.steps?.length ? "" : "disabled"}>体检录屏</button>
+      <button id="product-demo-render" class="button button-subtle" type="button" ${demo?.steps?.length ? "" : "disabled"}>生成真实产品片段</button>
+    </details>
+  </section>`;
+}
+
+function bindProductDemoEditor(project) {
+  const editor = workspace.querySelector(".product-demo-editor");
+  if (!editor) return;
+  const demo = project.workflow?.product_demo;
+  const fileInput = editor.querySelector("#product-demo-file");
+  const pending = editor.querySelector("#product-demo-pending");
+  const saveButton = editor.querySelector("#product-demo-save");
+  const renderButton = editor.querySelector("#product-demo-render");
+  const auditButton = editor.querySelector("#product-demo-audit");
+  const addButton = editor.querySelector("#product-demo-add-step");
+  const stepName = editor.querySelector("#product-demo-step");
+  const startInput = editor.querySelector("#product-demo-start");
+  const endInput = editor.querySelector("#product-demo-end");
+  const focusInputs = {
+    x: editor.querySelector("#product-demo-focus-x"),
+    y: editor.querySelector("#product-demo-focus-y"),
+    width: editor.querySelector("#product-demo-focus-width"),
+    height: editor.querySelector("#product-demo-focus-height"),
+  };
+  let sourceUrl = demo?.source_url || "";
+  let sourceDuration = Number(demo?.duration_seconds || 0);
+  const steps = Array.isArray(demo?.steps)
+    ? demo.steps.map((step) => ({ ...step }))
+    : [];
+  const renderPendingSteps = () => {
+    const items = steps.map((step, index) => `<li><span>${escapeHTML(step.label)} · ${escapeHTML(Number(step.start_seconds).toFixed(1))}–${escapeHTML(Number(step.end_seconds).toFixed(1))} 秒</span><button type="button" data-product-demo-remove="${index}" aria-label="删除操作步骤">×</button></li>`).join("");
+    pending.innerHTML = sourceUrl
+      ? `<strong>${demo && sourceUrl === demo.source_url ? "当前录屏" : "新录屏已上传"}</strong><span>${sourceDuration ? ` · ${sourceDuration.toFixed(1)} 秒` : ""}</span>${items ? `<ol>${items}</ol>` : "<small>请添加至少一个操作步骤。</small>"}`
+      : "<strong>尚未选择录屏。</strong><small>保存前请选择真实 MP4、MOV 或 WebM 录屏。</small>";
+    saveButton.disabled = !sourceUrl || !steps.length;
+    pending.querySelectorAll("[data-product-demo-remove]").forEach((button) => {
+      button.addEventListener("click", () => {
+        steps.splice(Number(button.dataset.productDemoRemove), 1);
+        renderPendingSteps();
+      });
+    });
+  };
+  renderPendingSteps();
+  fileInput.addEventListener("change", async () => {
+    const file = fileInput.files?.[0];
+    if (!file) return;
+    if (file.size > 500 * 1024 * 1024) {
+      pending.innerHTML = '<span class="is-error">录屏不能超过 500 MiB。</span>';
+      fileInput.value = "";
+      return;
+    }
+    pending.innerHTML = "<span>正在上传并读取录屏时长…</span>";
+    saveButton.disabled = true;
+    try {
+      const form = new FormData();
+      form.append("file", file);
+      const uploaded = await api(`/api/projects/${encodeURIComponent(project.id)}/product-demo/upload`, {
+        method: "POST",
+        headers: {},
+        body: form,
+      });
+      sourceUrl = uploaded.source_url;
+      sourceDuration = Number(uploaded.duration_seconds || 0);
+      if (steps.length) {
+        steps.splice(0, steps.length);
+        startInput.value = "0";
+        endInput.value = Math.min(3, sourceDuration || 3).toFixed(1);
+      }
+      renderPendingSteps();
+    } catch (error) {
+      pending.innerHTML = `<span class="is-error">${escapeHTML(error.message)}</span>`;
+      saveButton.disabled = true;
+    } finally {
+      fileInput.value = "";
+    }
+  });
+  addButton.addEventListener("click", () => {
+    const label = stepName.value.trim();
+    const start = Number(startInput.value);
+    const end = Number(endInput.value);
+    if (!label) {
+      showNotice("请填写这一步真实发生的产品操作。", true);
+      stepName.focus();
+      return;
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || end <= start || (sourceDuration && end > sourceDuration + 0.05)) {
+      showNotice("步骤时间必须递增，且不能超出录屏时长。", true);
+      return;
+    }
+    const previousEnd = steps.at(-1)?.end_seconds;
+    if (previousEnd !== undefined && start < Number(previousEnd) - 0.05) {
+      showNotice("操作步骤需要按时间顺序添加，不能重叠。", true);
+      return;
+    }
+    const focusValues = Object.fromEntries(
+      Object.entries(focusInputs).map(([key, input]) => [key, input?.value?.trim() || ""]),
+    );
+    const hasFocus = Object.values(focusValues).some(Boolean);
+    const focus = hasFocus
+      ? Object.fromEntries(Object.entries(focusValues).map(([key, value]) => [key, Number(value)]))
+      : null;
+    if (focus && (
+      Object.values(focus).some((value) => !Number.isFinite(value))
+      || focus.x < 0 || focus.x >= 1 || focus.y < 0 || focus.y >= 1
+      || focus.width <= 0 || focus.height <= 0
+      || focus.x + focus.width > 1.0001 || focus.y + focus.height > 1.0001
+    )) {
+      showNotice("聚焦区域必须填写完整的 X、Y、宽度和高度，且不能超出画面。", true);
+      return;
+    }
+    steps.push({ label, start_seconds: start, end_seconds: end, ...(focus ? { focus } : {}) });
+    stepName.value = "";
+    Object.values(focusInputs).forEach((input) => { if (input) input.value = ""; });
+    startInput.value = end.toFixed(1);
+    endInput.value = Math.min(sourceDuration || end + 3, end + 3).toFixed(1);
+    renderPendingSteps();
+  });
+  saveButton.addEventListener("click", async () => {
+    if (!sourceUrl || !steps.length) return;
+    saveButton.disabled = true;
+    try {
+      const updated = await api(`/api/projects/${encodeURIComponent(project.id)}/product-demo`, {
+        method: "PUT",
+        body: JSON.stringify({
+          expected_updated_at: project.updated_at,
+          source_url: sourceUrl,
+          source_type: "recording",
+          version: Number(demo?.version || 0) + 1,
+          steps,
+        }),
+      });
+      state.project = updated;
+      renderProject();
+      showNotice("真实产品操作序列已保存。", false);
+    } catch (error) {
+      showNotice(error.message, true);
+      saveButton.disabled = false;
+    }
+  });
+  renderButton?.addEventListener("click", async () => {
+    renderButton.disabled = true;
+    try {
+      const next = await api(`/api/projects/${encodeURIComponent(project.id)}/product-demo/render`, {
+        method: "POST",
+        body: JSON.stringify({ expected_updated_at: project.updated_at }),
+      });
+      state.project = next;
+      renderProject();
+      showNotice("真实产品操作片段已生成，可进入最终成片。", false);
+    } catch (error) {
+      renderButton.disabled = false;
+      showNotice(error.message, true);
+    }
+  });
+  auditButton?.addEventListener("click", async () => {
+    auditButton.disabled = true;
+    try {
+      const audit = await api(`/api/projects/${encodeURIComponent(project.id)}/product-demo/audit`);
+      const latest = await api(`/api/projects/${encodeURIComponent(project.id)}`);
+      latest.workflow.product_demo = {
+        ...(latest.workflow.product_demo || {}),
+        source_audit: audit,
+      };
+      state.project = latest;
+      renderProject();
+      showNotice(audit.status === "ready" ? "录屏体检通过。" : "录屏体检完成，请先看重录建议。", audit.status !== "ready");
+    } catch (error) {
+      auditButton.disabled = false;
+      showNotice(error.message, true);
+    }
+  });
 }
 
 function renderProject() {
@@ -1493,6 +2460,7 @@ function renderProject() {
   } else if ((item.status === "ready" || item.status === "stale") && isCurrent) {
     contentArea = `${item.status === "stale" ? `<p class="stage-stale-note" role="status">${escapeHTML(item.stale_reason || "上游内容已修改。")}</p>` : ""}
       ${item.validation_error ? `<p id="stage-validation-note" class="stage-stale-note" role="alert">镜头任务未通过 JSON 校验；原始输出已保留在编辑框中。请修正并保存后再确认。${escapeHTML(item.validation_error)}</p>` : ""}
+      ${(Array.isArray(item.screen_text_warnings) ? item.screen_text_warnings : []).map((warning) => `<p class="quality-warning" role="status">⚠ 屏幕文字：${escapeHTML(warning)}</p>`).join("")}
       <div class="content-toolbar">
         <label class="content-label" for="stage-content">${viewStage === "scenes" ? "逐镜任务 JSON" : "审阅草稿"}</label>
         <div class="content-view-switch" role="group" aria-label="草稿显示方式">
@@ -1541,14 +2509,18 @@ function renderProject() {
         ${project.series_id ? `<p class="project-series-note">EP${String(project.episode_number || 0).padStart(2, "0")} · ${escapeHTML(linkedSeries?.title || "所属故事系列")}</p>` : ""}
         <p class="project-description">${escapeHTML(project.brief.business)} · 面向 ${escapeHTML(project.brief.audience)}</p></div>
       <div class="project-heading-actions"><div class="project-state"><span class="state-dot" aria-hidden="true"></span>当前步骤：${escapeHTML(stageLabel(project.active_stage))}</div>
+        ${state.returnToProductionCanvasProjectId === project.id ? '<button class="button button-subtle" type="button" data-return-production-canvas>返回2D制作预演</button>' : ""}
         <button class="button button-subtle" type="button" data-open-production-canvas>2D 制作预演</button>
         <button class="button button-subtle" type="button" data-open-storyboard-canvas>打开手工分镜画布</button></div>
     </div>
+    ${renderMarketingReadiness(project)}
+    ${renderProductDemoEditor(project)}
+    ${renderProjectBrandKitControl(project)}
     <nav class="stage-rail" aria-label="创作步骤">${stepButtons}</nav>
     <section class="stage-panel" aria-labelledby="stage-title">
       <div class="stage-panel-heading"><div><p class="section-kicker">${escapeHTML(statusLabel(item, viewIndex, activeIndex))}</p>
         <h2 id="stage-title" tabindex="-1">${escapeHTML(stage.label)}</h2><p>${escapeHTML(stage.purpose)}</p></div><span class="stage-time">${escapeHTML(project.brief.duration_seconds)} 秒${project.track === "drama" ? "单集目标" : "目标"}时长</span></div>
-      ${viewStage === "script" ? `<div class="brief-strip"><strong>${project.track === "drama" ? "作品 / 项目名" : "产品 / 服务"}</strong><span>${escapeHTML(project.brief.product)}</span><strong>${project.track === "drama" ? "媒介 / 风格" : "风格"}</strong><span>${escapeHTML(project.brief.style)}</span></div>` : ""}
+      ${viewStage === "script" ? `<div class="brief-strip"><strong>${project.track === "drama" ? "作品 / 项目名" : "产品 / 服务"}</strong><span>${escapeHTML(project.brief.product)}</span><strong>${project.track === "drama" ? "媒介 / 风格" : "风格"}</strong><span>${escapeHTML(project.brief.style)}</span>${project.track === "marketing" && project.brief.product_facts ? `<strong>提供的产品事实</strong><span>${escapeHTML(project.brief.product_facts.slice(0, 240))}</span>` : ""}${project.track === "marketing" && project.brief.demo_material ? `<strong>演示素材</strong><span>${escapeHTML(project.brief.demo_material.slice(0, 180))}</span>` : ""}${project.track === "marketing" && project.brief.cta ? `<strong>目标 CTA</strong><span>${escapeHTML(project.brief.cta)}</span>` : ""}</div>` : ""}
       <div class="stage-content">${contentArea}</div>
       ${viewStage === "script" || viewStage === "storyboard" ? renderReviewPanel(project, viewStage) : ""}
       ${editorContent && !isVideo ? '<div class="quality-check-bar"><button class="button button-subtle" id="run-quality-check" type="button">运行质量检查</button><div id="quality-results" class="quality-results" role="status" aria-live="polite"></div></div>' : ""}
@@ -1558,6 +2530,9 @@ function renderProject() {
 
   workspace.querySelectorAll("[data-review-form]").forEach((form) => {
     form.addEventListener("submit", submitProjectReview);
+  });
+  workspace.querySelectorAll("[data-review-revision-plan]").forEach((form) => {
+    form.addEventListener("submit", saveReviewRevisionPlan);
   });
   workspace.querySelectorAll("[data-stage]").forEach((button) => {
     button.addEventListener("click", async () => {
@@ -1573,6 +2548,8 @@ function renderProject() {
       renderProject();
     });
   });
+  workspace.querySelector("#apply-project-brand-kit")?.addEventListener("click", saveProjectBrandKit);
+  bindProductDemoEditor(project);
   const stageEditor = workspace.querySelector("#stage-content");
   const stagePreview = workspace.querySelector("#stage-preview");
   workspace.querySelectorAll("[data-revision-index]").forEach((button) => {
@@ -1589,6 +2566,17 @@ function renderProject() {
   });
   workspace.querySelector("[data-open-storyboard-canvas]")?.addEventListener("click", openStoryboardCanvas);
   workspace.querySelector("[data-open-production-canvas]")?.addEventListener("click", openProductionCanvas);
+  workspace.querySelector("[data-return-production-canvas]")?.addEventListener("click", async () => {
+    if (stageEditor && stageEditor.value !== (item.content || "")) {
+      const discard = await confirmInApp({
+        title: "放弃未保存的修改？",
+        message: "返回 2D 制作预演前，当前步骤的未保存编辑将丢失。",
+        confirmLabel: "放弃修改并返回",
+      });
+      if (!discard) return;
+    }
+    renderProductionCanvas(project);
+  });
   workspace.querySelector("#run-quality-check")?.addEventListener("click", runStageQualityCheck);
   workspace.querySelector("#preview-stage-view")?.addEventListener("click", (event) => {
     stagePreview.innerHTML = viewStage === "scenes" ? renderScenePlanPreview(stageEditor.value) : renderMarkdown(stageEditor.value);
@@ -1618,11 +2606,16 @@ function renderProject() {
         manageVideoJob(button.dataset.shotId, "cancel");
       } else if (button.dataset.shotAction === "resume-video") {
         manageVideoJob(button.dataset.shotId, "resume");
+      } else if (button.dataset.shotAction === "reconcile-video") {
+        reconcileVideoJob(button.dataset.shotId);
+      } else if (button.dataset.shotAction === "approve-image") {
+        approveShotImage(button.dataset.shotId);
       } else {
         generateShotAsset(button.dataset.shotId, button.dataset.shotAction);
       }
     });
   });
+  workspace.querySelectorAll("[data-shot-image-upload]").forEach((input) => input.addEventListener("change", () => uploadShotImage(input)));
   workspace.querySelectorAll("[data-save-shot-assets]").forEach((button) => {
     button.addEventListener("click", () => saveShotAssetAssignments(button.dataset.saveShotAssets));
   });
@@ -1637,7 +2630,27 @@ function renderProject() {
   });
   workspace.querySelector("#save-render-order")?.addEventListener("click", saveRenderOrder);
   workspace.querySelector("#save-assembly-settings")?.addEventListener("click", saveAssemblySettings);
+  workspace.querySelector("#build-contact-sheet")?.addEventListener("click", () => buildContactSheet());
   workspace.querySelector("#assemble-final-video")?.addEventListener("click", assembleFinalVideo);
+  workspace.querySelector("#run-marketing-audit")?.addEventListener("click", runMarketingAudit);
+  workspace.querySelector("#auto-finalize-marketing")?.addEventListener("click", autoFinalizeMarketingVideo);
+  workspace.querySelector("#generate-narration")?.addEventListener("click", generateNarrationAudio);
+  workspace.querySelector("#preview-narration")?.addEventListener("click", previewNarrationVoice);
+  workspace.querySelector("#assembly-bgm-upload")?.addEventListener("click", () => workspace.querySelector("#assembly-bgm-file")?.click());
+  workspace.querySelector("#assembly-bgm-file")?.addEventListener("change", (event) => uploadBgmTrack(event.target));
+  workspace.querySelector("#assembly-bgm-delete")?.addEventListener("click", deleteSelectedBgmTrack);
+  workspace.querySelector("#assembly-bgm-volume")?.addEventListener("input", (event) => {
+    const output = workspace.querySelector("#assembly-bgm-volume-value");
+    if (output) output.textContent = `${event.target.value}%`;
+  });
+  workspace.querySelector("#assembly-sfx-upload")?.addEventListener("click", () => workspace.querySelector("#assembly-sfx-file")?.click());
+  workspace.querySelector("#assembly-sfx-file")?.addEventListener("change", (event) => uploadSfxTrack(event.target));
+  workspace.querySelector("#assembly-sfx-delete")?.addEventListener("click", deleteSelectedSfxTrack);
+  workspace.querySelector("#assembly-sfx-volume")?.addEventListener("input", (event) => {
+    const output = workspace.querySelector("#assembly-sfx-volume-value");
+    if (output) output.textContent = `${event.target.value}%`;
+  });
+  fillAudioSelects();
   document.querySelector("#approve-stage")?.addEventListener("click", approveStage);
   document.querySelector("#save-content")?.addEventListener("click", saveContent);
   scheduleVideoJobRefresh();
@@ -1681,6 +2694,18 @@ function recordDate(value) {
   }).format(date);
 }
 
+function relativeTime(value) {
+  if (!value) return "—";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "—";
+  const seconds = Math.round((Date.now() - date.getTime()) / 1000);
+  if (seconds < 45) return "刚刚";
+  if (seconds < 3600) return `${Math.max(1, Math.floor(seconds / 60))} 分钟前`;
+  if (seconds < 86400) return `${Math.floor(seconds / 3600)} 小时前`;
+  if (seconds < 86400 * 7) return `${Math.floor(seconds / 86400)} 天前`;
+  return recordDate(value);
+}
+
 function videoShotStats(project) {
   const video = project.workflow?.video || {};
   const shots = Array.isArray(video.shots) ? video.shots : [];
@@ -1721,21 +2746,285 @@ function recordArtifactButton(project, stageId, label) {
   </button>`;
 }
 
-function filterProductionRecords() {
-  const search = document.querySelector("#record-search")?.value.trim().toLocaleLowerCase() || "";
-  let visibleCount = 0;
-  document.querySelectorAll("[data-record-card]").forEach((card) => {
-    const matchesSearch = !search || card.dataset.searchText.toLocaleLowerCase().includes(search);
-    const matchesFilter = state.recordFilter === "all"
-      || (state.recordFilter === "complete" && card.dataset.complete === "true")
-      || (state.recordFilter === "active" && card.dataset.complete !== "true");
-    card.hidden = !(matchesSearch && matchesFilter);
-    if (!card.hidden) visibleCount += 1;
+const RECORD_PAGE_SIZES = [9, 18, 36];
+let recordSearchTimer = null;
+let recordSelection = new Set();
+
+function recordQueryState() {
+  if (!state.recordQuery) {
+    state.recordQuery = {
+      q: "", status: "all", track: "all", sort: "updated_desc",
+      page: 1, pageSize: 9, total: 0, totalPages: 1, items: [], loading: false, error: "",
+    };
+  }
+  return state.recordQuery;
+}
+
+async function loadRecords() {
+  const query = recordQueryState();
+  query.requestId = (query.requestId || 0) + 1;
+  const requestId = query.requestId;
+  query.loading = true;
+  const count = workspace.querySelector("#record-count");
+  if (count) count.textContent = "加载中…";
+  const params = new URLSearchParams({
+    q: query.q, status: query.status, track: query.track, sort: query.sort,
+    page: String(query.page), page_size: String(query.pageSize),
   });
-  const count = document.querySelector("#record-count");
-  if (count) count.textContent = `${visibleCount} 条记录`;
-  const empty = document.querySelector("#record-filter-empty");
-  if (empty) empty.hidden = visibleCount > 0;
+  try {
+    const result = await api(`/api/projects/query?${params.toString()}`);
+    if (query.requestId !== requestId) return;
+    query.items = Array.isArray(result.items) ? result.items : [];
+    query.total = Number(result.total) || 0;
+    query.totalPages = Number(result.total_pages) || 1;
+    query.page = Number(result.page) || 1;
+    query.pageSize = Number(result.page_size) || query.pageSize;
+    query.error = "";
+  } catch (error) {
+    if (query.requestId !== requestId) return;
+    query.items = [];
+    query.total = 0;
+    query.totalPages = 1;
+    query.error = error.message;
+  } finally {
+    if (query.requestId === requestId) query.loading = false;
+  }
+  paintRecords();
+}
+
+function recordCardMarkup(project) {
+  const status = productionState(project);
+  const completedStages = Object.values(project.workflow || {}).filter((item) => item.status === "approved").length
+    + (videoShotStats(project).complete ? 1 : 0);
+  const brief = project.brief || {};
+  const searchText = [project.track === "drama" ? "短剧 漫剧" : "品牌营销视频", project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
+  return `<article class="record-card" data-record-card data-complete="${status.complete}" data-search-text="${escapeHTML(searchText)}">
+    <header class="record-card-heading">
+      <label class="record-check" title="选择此项目"><input type="checkbox" data-select-record="${escapeHTML(project.id)}" aria-label="选择 ${escapeHTML(project.title || "未命名制作")}" ${recordSelection.has(project.id) ? "checked" : ""} /></label>
+      <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : "品牌营销视频")} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒</p>
+        <h2>${escapeHTML(project.title || "未命名制作")}</h2></div>
+      <span class="record-status ${status.complete ? "is-complete" : ""}">${escapeHTML(status.label)}</span>
+    </header>
+    <p class="record-card-summary">${escapeHTML(brief.business || "创作项目")}${brief.audience ? ` · 面向 ${escapeHTML(brief.audience)}` : ""}</p>
+    <div class="record-progress"><span>流程进度</span><strong>${completedStages} / ${state.config.stages.length} 步已确认</strong></div>
+    <div class="record-artifact-links" aria-label="产物状态">
+      ${recordArtifactButton(project, "script", "脚本")}
+      ${recordArtifactButton(project, "storyboard", "分镜")}
+      ${recordArtifactButton(project, "video", "视频片段")}
+    </div>
+    <footer class="record-card-footer"><span>最近更新 ${escapeHTML(recordDate(project.updated_at))}${(project.review_count || project.review_records?.length) ? ` · ${project.review_count || project.review_records.length} 条审阅` : ""}</span>
+      <span class="record-card-actions">
+        <button class="record-action" type="button" data-rename-record="${escapeHTML(project.id)}" title="重命名">重命名</button>
+        <button class="record-action is-danger" type="button" data-delete-record="${escapeHTML(project.id)}" title="永久删除">删除</button>
+        <button class="record-open-button" type="button" data-open-record="${escapeHTML(project.id)}">查看产物 <span aria-hidden="true">↗</span></button>
+      </span>
+    </footer>
+  </article>`;
+}
+
+function paintRecords() {
+  const query = recordQueryState();
+  const grid = workspace.querySelector("#records-grid");
+  const pagination = workspace.querySelector("#records-pagination");
+  const count = workspace.querySelector("#record-count");
+  if (!grid) return;
+  if (count) count.textContent = query.error ? "加载失败" : `共 ${query.total} 条记录`;
+
+  if (query.error) {
+    grid.innerHTML = `<div class="records-empty"><h2>制作记录加载失败</h2><p>${escapeHTML(query.error)}</p>
+      <button class="button button-subtle" type="button" data-retry-records>重试</button></div>`;
+    if (pagination) pagination.innerHTML = "";
+    grid.querySelector("[data-retry-records]")?.addEventListener("click", () => loadRecords());
+    updateRecordBulk();
+    return;
+  }
+
+  if (!query.items.length) {
+    const noFilter = !query.q && query.status === "all" && query.track === "all";
+    grid.innerHTML = noFilter
+      ? `<div class="records-empty"><span class="records-empty-mark" aria-hidden="true">▤</span><h2>还没有制作记录</h2>
+          <p>创建创作流程后，确认过的脚本、分镜、逐镜片段和 AI 剪辑方案都会保存在这里。</p>
+          <button class="button button-primary" id="record-empty-new-workflow" type="button">创建第一个项目 <span aria-hidden="true">↗</span></button></div>`
+      : `<p id="record-filter-empty" class="record-filter-empty">没有符合条件的制作记录。试试换个关键词或放宽筛选。</p>`;
+    if (pagination) pagination.innerHTML = "";
+    grid.querySelector("#record-empty-new-workflow")?.addEventListener("click", () => startNewWorkflowFromRecords());
+    updateRecordBulk();
+    return;
+  }
+
+  grid.innerHTML = query.items.map(recordCardMarkup).join("");
+  grid.querySelectorAll("[data-select-record]").forEach((input) => {
+    input.addEventListener("change", () => {
+      if (input.checked) recordSelection.add(input.dataset.selectRecord);
+      else recordSelection.delete(input.dataset.selectRecord);
+      updateRecordBulk();
+    });
+  });
+  grid.querySelectorAll("[data-open-record]").forEach((button) => {
+    button.addEventListener("click", () => openProductionRecord(button.dataset.openRecord));
+  });
+  grid.querySelectorAll("[data-rename-record]").forEach((button) => {
+    button.addEventListener("click", () => openRenameProject(button.dataset.renameRecord));
+  });
+  grid.querySelectorAll("[data-delete-record]").forEach((button) => {
+    button.addEventListener("click", () => deleteProjectRecord(button.dataset.deleteRecord));
+  });
+
+  if (!pagination) return;
+  pagination.innerHTML = `<button class="button button-subtle" type="button" data-record-page="prev" ${query.page <= 1 ? "disabled" : ""}>上一页</button>
+    <span class="record-page-info">第 <strong>${query.page}</strong> / ${query.totalPages} 页</span>
+    <button class="button button-subtle" type="button" data-record-page="next" ${query.page >= query.totalPages ? "disabled" : ""}>下一页</button>
+    <label class="record-select">每页
+      <select id="record-page-size">${RECORD_PAGE_SIZES.map((size) => `<option value="${size}" ${query.pageSize === size ? "selected" : ""}>${size}</option>`).join("")}</select> 条</label>`;
+  pagination.querySelectorAll("[data-record-page]").forEach((button) => {
+    button.addEventListener("click", () => {
+      if (button.disabled) return;
+      query.page = button.dataset.recordPage === "prev" ? Math.max(1, query.page - 1) : query.page + 1;
+      loadRecords();
+    });
+  });
+  pagination.querySelector("#record-page-size")?.addEventListener("change", (event) => {
+    query.pageSize = Number(event.currentTarget.value) || 9;
+    query.page = 1;
+    loadRecords();
+  });
+  updateRecordBulk();
+}
+
+function updateRecordBulk() {
+  const bulk = workspace.querySelector("#record-bulk");
+  if (!bulk) return;
+  const known = new Set(recordQueryState().items.map((item) => item.id));
+  recordSelection = new Set([...recordSelection].filter((id) => known.has(id)));
+  const count = recordSelection.size;
+  bulk.hidden = known.size === 0;
+  const label = workspace.querySelector("#record-bulk-count");
+  if (label) label.textContent = `已选 ${count} 项`;
+  const clearButton = workspace.querySelector("#record-bulk-clear");
+  if (clearButton) clearButton.disabled = count === 0;
+  const deleteButton = workspace.querySelector("#record-bulk-delete");
+  if (deleteButton) {
+    deleteButton.disabled = count === 0;
+    deleteButton.textContent = count > 0 ? `删除所选（${count}）` : "删除所选";
+  }
+  const exportButton = workspace.querySelector("#record-bulk-export");
+  if (exportButton) {
+    exportButton.disabled = count === 0;
+    exportButton.textContent = count > 0 ? `导出交付包（${count}）` : "导出交付包";
+  }
+  const selectAll = workspace.querySelector("#record-select-all");
+  if (selectAll) {
+    selectAll.checked = count > 0 && count === known.size && known.size > 0;
+    selectAll.indeterminate = count > 0 && count < known.size;
+  }
+  workspace.querySelectorAll("[data-select-record]").forEach((input) => {
+    input.checked = recordSelection.has(input.dataset.selectRecord);
+  });
+  workspace.querySelectorAll("[data-record-card]").forEach((card) => {
+    const input = card.querySelector("[data-select-record]");
+    card.classList.toggle("is-selected", Boolean(input?.checked));
+  });
+  const refresh = workspace.querySelector("#records-refresh");
+  if (refresh) refresh.disabled = recordQueryState().loading;
+}
+
+async function bulkDeleteRecords() {
+  const ids = [...recordSelection];
+  if (!ids.length) return;
+  const confirmed = await confirmInApp({
+    title: `删除选中的 ${ids.length} 个项目？`,
+    message: "这些项目的脚本、分镜、视频片段、审阅记录，以及只被它们引用的本地媒体都会被删除，无法恢复。需要保留请先导出项目副本。",
+    confirmLabel: `删除 ${ids.length} 个项目`,
+    cancelLabel: "取消",
+  });
+  if (!confirmed) return;
+  try {
+    const result = await api("/api/projects/batch-delete", {
+      method: "POST",
+      body: JSON.stringify({ ids }),
+    });
+    const deleted = new Set(result.deleted || []);
+    state.projects = state.projects.filter((item) => !deleted.has(item.id));
+    if (state.project && deleted.has(state.project.id)) state.project = null;
+    recordSelection.clear();
+    renderProjects();
+    await loadRecords();
+    showNotice(`已删除 ${deleted.size} 个项目。`);
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+async function bulkExportRecords() {
+  const ids = [...recordSelection];
+  if (!ids.length) return;
+  const button = workspace.querySelector("#record-bulk-export");
+  if (button) {
+    button.disabled = true;
+    button.textContent = "正在打包…";
+  }
+  try {
+    const response = await fetch("/api/projects/batch-export", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids }),
+    });
+    if (!response.ok) {
+      const payload = await response.json().catch(() => ({}));
+      throw new Error(payload.detail || `批量导出失败（HTTP ${response.status}）。`);
+    }
+    const blob = await response.blob();
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, "");
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `agent-platform-batch-${stamp}.zip`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+    showNotice(`已导出 ${ids.length} 个项目的交付包（失败项写在包内 manifest.json）。`);
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (button) {
+      button.disabled = recordSelection.size === 0;
+      button.textContent = `导出交付包（${recordSelection.size}）`;
+    }
+  }
+}
+
+async function deleteProjectRecord(projectId) {
+  const project = recordQueryState().items.find((item) => item.id === projectId)
+    || state.projects.find((item) => item.id === projectId);
+  if (!project) return;
+  const confirmed = await confirmInApp({
+    title: "永久删除这个项目？",
+    message: `“${project.title || "未命名制作"}”的脚本、分镜、视频片段、审阅记录，以及只被它引用的本地媒体都会被删除，无法恢复。需要保留请先导出项目副本。`,
+    confirmLabel: "永久删除",
+    cancelLabel: "取消",
+  });
+  if (!confirmed) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}`, { method: "DELETE" });
+    state.projects = state.projects.filter((item) => item.id !== projectId);
+    if (state.project?.id === projectId) state.project = null;
+    renderProjects();
+    if (state.recordQuery?.items.length === 1 && state.recordQuery.page > 1) state.recordQuery.page -= 1;
+    await loadRecords();
+    showNotice("项目已删除。");
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+async function startNewWorkflowFromRecords() {
+  if (!(await ensureCanvasSavedBeforeNavigation())) return;
+  state.project = null;
+  state.viewStage = null;
+  showNotice("");
+  renderWorkflowSetup();
+  renderProjects();
 }
 
 async function importProjectBundleFromFile(input) {
@@ -1784,32 +3073,7 @@ function renderProductionRecords() {
   viewToggle.disabled = true;
   syncModelControl();
 
-  const records = state.projects.filter((project) => project.mode === "workflow");
-  const cards = records.map((project) => {
-    const status = productionState(project);
-    const completedStages = Object.values(project.workflow || {}).filter((item) => item.status === "approved").length
-      + (videoShotStats(project).complete ? 1 : 0);
-    const brief = project.brief || {};
-    const searchText = [project.track === "drama" ? "短剧 漫剧" : "品牌营销视频", project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
-    return `<article class="record-card" data-record-card data-complete="${status.complete}" data-search-text="${escapeHTML(searchText)}">
-      <header class="record-card-heading">
-        <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : "品牌营销视频")} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒</p>
-          <h2>${escapeHTML(project.title || "未命名制作")}</h2></div>
-        <span class="record-status ${status.complete ? "is-complete" : ""}">${escapeHTML(status.label)}</span>
-      </header>
-      <p class="record-card-summary">${escapeHTML(brief.business || "创作项目")}${brief.audience ? ` · 面向 ${escapeHTML(brief.audience)}` : ""}</p>
-      <div class="record-progress"><span>流程进度</span><strong>${completedStages} / ${state.config.stages.length} 步已确认</strong></div>
-      <div class="record-artifact-links" aria-label="产物状态">
-        ${recordArtifactButton(project, "script", "脚本")}
-        ${recordArtifactButton(project, "storyboard", "分镜")}
-        ${recordArtifactButton(project, "video", "视频片段")}
-      </div>
-      <footer class="record-card-footer"><span>最近更新 ${escapeHTML(recordDate(project.updated_at))}${(project.review_count || project.review_records?.length) ? ` · ${project.review_count || project.review_records.length} 条审阅` : ""}</span>
-        <button class="record-open-button" type="button" data-open-record="${escapeHTML(project.id)}">查看产物 <span aria-hidden="true">↗</span></button>
-      </footer>
-    </article>`;
-  }).join("");
-
+  const query = recordQueryState();
   workspace.innerHTML = `<section class="records-screen" aria-labelledby="records-title">
     <header class="records-heading"><div><p class="section-kicker">作品库</p><h1 id="records-title">制作记录</h1>
       <p>每次创作都会保留脚本、逐镜任务、视频片段和 AI 剪辑方案，随时回看或继续制作。</p></div>
@@ -1817,47 +3081,138 @@ function renderProductionRecords() {
         <input id="project-import-file" type="file" accept=".zip,application/zip" hidden />
         <button class="button button-primary" id="records-new-workflow" type="button">新建创作流程 <span aria-hidden="true">↗</span></button></div>
     </header>
-    ${records.length ? `<div class="record-toolbar">
-      <label class="record-search" for="record-search"><span class="sr-only">搜索制作记录</span><span aria-hidden="true">⌕</span><input id="record-search" type="search" placeholder="搜索项目名称、故事设定或业务" /></label>
+    <div class="record-toolbar">
+      <label class="record-search" for="record-search"><span class="sr-only">搜索制作记录</span><span aria-hidden="true">⌕</span>
+        <input id="record-search" type="search" placeholder="搜索项目名称、故事设定或业务" value="${escapeHTML(query.q)}" /></label>
       <div class="record-toolbar-meta"><span id="record-count"></span>
-        <div class="record-filters" role="group" aria-label="筛选制作记录">
-          <button type="button" data-record-filter="all" aria-pressed="${state.recordFilter === "all"}">全部</button>
-          <button type="button" data-record-filter="active" aria-pressed="${state.recordFilter === "active"}">进行中</button>
-          <button type="button" data-record-filter="complete" aria-pressed="${state.recordFilter === "complete"}">已完成</button>
+        <button class="record-refresh" id="records-refresh" type="button" title="刷新列表"><span aria-hidden="true">↻</span> 刷新</button>
+        <span class="record-divider" aria-hidden="true"></span>
+        <div class="record-filters" role="group" aria-label="按进度筛选">
+          <button type="button" data-record-filter="all" aria-pressed="${query.status === "all"}">全部</button>
+          <button type="button" data-record-filter="active" aria-pressed="${query.status === "active"}">进行中</button>
+          <button type="button" data-record-filter="complete" aria-pressed="${query.status === "complete"}">已完成</button>
         </div>
+        <span class="record-divider" aria-hidden="true"></span>
+        <label class="record-select">类型
+          <select id="record-track">${[["all", "全部类型"], ["drama", "短剧 / 漫剧"], ["marketing", "品牌营销"]].map(([value, label]) => `<option value="${value}" ${query.track === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+        <label class="record-select">排序
+          <select id="record-sort">${[["updated_desc", "最近更新"], ["created_desc", "创建时间"], ["title", "名称"]].map(([value, label]) => `<option value="${value}" ${query.sort === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
       </div>
     </div>
-    <div class="records-grid">${cards}</div>
-    <p id="record-filter-empty" class="record-filter-empty" hidden>没有符合条件的制作记录。</p>`
-      : `<div class="records-empty"><span class="records-empty-mark" aria-hidden="true">▤</span><h2>还没有制作记录</h2>
-        <p>创建创作流程后，确认过的脚本、分镜、逐镜片段和 AI 剪辑方案都会保存在这里。</p>
-        <button class="button button-primary" id="record-empty-new-workflow" type="button">创建第一个项目 <span aria-hidden="true">↗</span></button></div>`}
+    <div class="record-bulk" id="record-bulk" hidden>
+      <label class="record-select-all"><input type="checkbox" id="record-select-all" /> 全选本页</label>
+      <span id="record-bulk-count">已选 0 项</span>
+      <button class="button button-subtle" id="record-bulk-clear" type="button" disabled>取消选择</button>
+      <button class="button button-subtle" id="record-bulk-export" type="button" disabled>导出交付包</button>
+      <button class="button record-danger" id="record-bulk-delete" type="button" disabled>删除所选</button>
+    </div>
+    <div class="records-grid" id="records-grid" aria-live="polite"></div>
+    <nav class="record-pagination" id="records-pagination" aria-label="制作记录分页"></nav>
   </section>`;
 
-  workspace.querySelectorAll("[data-open-record]").forEach((button) => {
-    button.addEventListener("click", () => openProductionRecord(button.dataset.openRecord));
-  });
   workspace.querySelector("#import-project")?.addEventListener("click", () => workspace.querySelector("#project-import-file")?.click());
   workspace.querySelector("#project-import-file")?.addEventListener("change", (event) => importProjectBundleFromFile(event.currentTarget));
-  workspace.querySelector("#records-new-workflow, #record-empty-new-workflow")?.addEventListener("click", async () => {
-    if (!(await ensureCanvasSavedBeforeNavigation())) return;
-    state.project = null;
-    state.viewStage = null;
-    showNotice("");
-    renderWorkflowSetup();
-    renderProjects();
+  workspace.querySelector("#records-new-workflow")?.addEventListener("click", startNewWorkflowFromRecords);
+  const searchInput = workspace.querySelector("#record-search");
+  searchInput?.addEventListener("input", (event) => {
+    const value = event.currentTarget.value;
+    clearTimeout(recordSearchTimer);
+    recordSearchTimer = setTimeout(() => {
+      const current = recordQueryState();
+      current.q = value.trim();
+      current.page = 1;
+      loadRecords();
+    }, 250);
   });
-  workspace.querySelector("#record-search")?.addEventListener("input", filterProductionRecords);
+  searchInput?.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      event.currentTarget.blur();
+    }
+  });
   workspace.querySelectorAll("[data-record-filter]").forEach((button) => {
     button.addEventListener("click", () => {
-      state.recordFilter = button.dataset.recordFilter;
+      const current = recordQueryState();
+      current.status = button.dataset.recordFilter;
+      current.page = 1;
       workspace.querySelectorAll("[data-record-filter]").forEach((filter) => {
         filter.setAttribute("aria-pressed", String(filter === button));
       });
-      filterProductionRecords();
+      loadRecords();
     });
   });
-  filterProductionRecords();
+  workspace.querySelector("#record-track")?.addEventListener("change", (event) => {
+    const current = recordQueryState();
+    current.track = event.currentTarget.value;
+    current.page = 1;
+    loadRecords();
+  });
+  workspace.querySelector("#record-sort")?.addEventListener("change", (event) => {
+    const current = recordQueryState();
+    current.sort = event.currentTarget.value;
+    current.page = 1;
+    loadRecords();
+  });
+  workspace.querySelector("#records-refresh")?.addEventListener("click", () => refreshRecords());
+  workspace.querySelector("#record-select-all")?.addEventListener("change", (event) => {
+    const checked = event.currentTarget.checked;
+    recordSelection = checked
+      ? new Set(recordQueryState().items.map((item) => item.id))
+      : new Set();
+    workspace.querySelectorAll("[data-select-record]").forEach((input) => {
+      input.checked = checked;
+    });
+    updateRecordBulk();
+  });
+  workspace.querySelector("#record-bulk-clear")?.addEventListener("click", () => {
+    recordSelection.clear();
+    updateRecordBulk();
+  });
+  workspace.querySelector("#record-bulk-delete")?.addEventListener("click", () => bulkDeleteRecords());
+  workspace.querySelector("#record-bulk-export")?.addEventListener("click", () => bulkExportRecords());
+  document.addEventListener("keydown", recordShortcuts);
+  loadRecords();
+}
+
+function removeRecordShortcuts() {
+  document.removeEventListener("keydown", recordShortcuts);
+}
+
+function isTextEntry(target) {
+  if (!(target instanceof HTMLElement)) return false;
+  if (target.isContentEditable) return true;
+  if (target.tagName === "TEXTAREA") return true;
+  if (target.tagName !== "INPUT") return false;
+  const type = (target.getAttribute("type") || "text").toLowerCase();
+  return !["checkbox", "radio", "button", "submit", "reset", "range", "color", "file"].includes(type);
+}
+
+function recordShortcuts(event) {
+  if (state.viewMode !== "records") return;
+  if (event.key === "/" && !isTextEntry(event.target)) {
+    event.preventDefault();
+    workspace.querySelector("#record-search")?.focus();
+    return;
+  }
+  if (event.key !== "Escape") return;
+  const search = workspace.querySelector("#record-search");
+  if (search && search.value) {
+    search.value = "";
+    const current = recordQueryState();
+    current.q = "";
+    current.page = 1;
+    loadRecords();
+    return;
+  }
+  if (recordSelection.size) {
+    recordSelection.clear();
+    updateRecordBulk();
+  }
+}
+
+async function refreshRecords() {
+  await Promise.all([refreshProjects(), loadRecords()]);
+  showNotice("制作记录已刷新。");
 }
 
 function recordContentCard(project, stageId, label) {
@@ -1956,6 +3311,7 @@ function renderReviewTimeline(project) {
   const entries = records.map((record) => `<li class="project-review-entry">
     <div class="review-history-meta"><strong>${escapeHTML(record.target_label || "项目内容")}</strong><span>${escapeHTML(reviewDecisionLabels[record.decision] || "意见")}</span><span>${escapeHTML(reviewCategoryLabels[record.category] || record.category || "综合")}</span>${record.timecode ? `<span>时间码 ${escapeHTML(record.timecode)}</span>` : ""}<time>${escapeHTML(recordDate(record.created_at))}</time><span class="review-version-badge ${record.is_current ? "" : "is-historical"}">${record.is_current ? "当前版本" : "历史版本"}</span></div>
     ${record.note ? `<p>${escapeHTML(record.note)}</p>` : "<p>确认通过。</p>"}
+    ${record.revision_plan ? `<span class="review-plan-status">修订计划：${escapeHTML(record.revision_plan.is_stale ? "源版本已变化" : revisionPlanStatusLabels[record.revision_plan.status] || "待处理")}</span>` : ""}
     <button class="button button-subtle" type="button" data-review-open-target="${escapeHTML(record.target_type)}" data-review-open-id="${escapeHTML(record.target_id || "")}">打开对应阶段</button>
   </li>`).join("");
   return `<section class="project-review-timeline" aria-labelledby="project-review-title"><div class="review-panel-heading"><div><p class="section-kicker">项目历史 · 按版本留存</p><h2 id="project-review-title">审阅记录</h2></div><span>${records.length} 条</span></div>
@@ -2040,6 +3396,55 @@ async function submitProjectReview(event) {
   }
 }
 
+async function saveReviewRevisionPlan(event) {
+  event.preventDefault();
+  if (!state.project) return;
+  const form = event.currentTarget;
+  const projectId = state.project.id;
+  const reviewId = form.dataset.reviewId;
+  const status = event.submitter?.dataset.planStatus || "draft";
+  const instruction = form.elements.instruction.value.trim();
+  if (!instruction) {
+    showNotice("请填写具体的修订要求。", true);
+    form.elements.instruction.focus();
+    return;
+  }
+  const buttons = [...form.querySelectorAll('button[type="submit"]')];
+  buttons.forEach((button) => { button.disabled = true; });
+  try {
+    const updatedProject = await api(`/api/projects/${encodeURIComponent(projectId)}/reviews/${encodeURIComponent(reviewId)}/revision-plan`, {
+      method: "PUT",
+      body: JSON.stringify({
+        expected_updated_at: form.elements.expected_updated_at.value,
+        instruction,
+        status,
+      }),
+    });
+    if (state.project?.id !== projectId) {
+      showNotice("修订计划已保存到原项目；当前打开的项目未更改。", false);
+      return;
+    }
+    state.project = updatedProject;
+    showNotice(status === "queued"
+      ? "修订计划已排队；不会自动调用模型，需你手动启动下一次生成。"
+      : "修订计划已保存为草稿；不会自动用于生成。", false);
+    if (state.viewMode === "record-detail") renderProductionRecordDetail(state.project);
+    else renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+    if (error.message.includes("已更新") || error.message.includes("源内容已变化")) {
+      try {
+        const refreshed = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+        if (state.project?.id !== projectId) return;
+        state.project = refreshed;
+        renderProject();
+      } catch { /* Keep the current plan available for manual recovery. */ }
+    } else {
+      buttons.forEach((button) => { if (button.isConnected) button.disabled = false; });
+    }
+  }
+}
+
 async function ensureCanvasSavedBeforeNavigation() {
   if (state.viewMode !== "canvas" || !canvasIsDirty()) return true;
   const saved = await saveStoryboardCanvas();
@@ -2075,12 +3480,971 @@ async function showProductionRecords() {
   renderProductionRecords();
 }
 
+/* ---------------- 图片创作 ---------------- */
+
+const STUDIO_RATIO_VALUES = {
+  "1:1": 1,
+  "3:4": 3 / 4,
+  "4:3": 4 / 3,
+  "9:16": 9 / 16,
+  "16:9": 16 / 9,
+  "2:3": 2 / 3,
+  "3:2": 3 / 2,
+};
+let studioTimer = null;
+let studioSearchTimer = null;
+
+function studioState() {
+  if (!state.imageStudio) {
+    state.imageStudio = {
+      presets: [],
+      styles: [],
+      aspectRatios: [],
+      examples: [],
+      provider: null,
+      maxBatch: 4,
+      maxPromptChars: 1200,
+      dailyLimit: 0,
+      preset: "product_main",
+      style: "photoreal",
+      ratio: "",
+      count: 1,
+      referenceId: "",
+      prompt: "",
+      images: [],
+      nextOffset: null,
+      total: 0,
+      totalAll: 0,
+      counts: {},
+      filterPreset: "all",
+      search: "",
+      busy: false,
+      busyStartedAt: null,
+      loading: false,
+      loaded: false,
+      note: "",
+      noteError: false,
+      failures: [],
+      lastRequest: null,
+      uncertainSubmissionPending: false,
+    };
+  }
+  return state.imageStudio;
+}
+
+function studioFormatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
+  return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function studioFormatDuration(ms) {
+  if (!Number.isFinite(ms) || ms <= 0) return "";
+  return ms >= 10000 ? `${Math.round(ms / 1000)} 秒` : `${(ms / 1000).toFixed(1)} 秒`;
+}
+
+function studioFormatTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+
+function studioThumbStyle(image) {
+  if (image.width && image.height) return `aspect-ratio: ${image.width} / ${image.height};`;
+  const ratio = STUDIO_RATIO_VALUES[image.aspect_ratio];
+  return ratio ? `aspect-ratio: ${ratio};` : "";
+}
+
+function studioCardMeta(image) {
+  const dims = image.width && image.height ? `${image.width}×${image.height}` : "";
+  return [
+    image.preset_label,
+    image.style_label,
+    image.aspect_ratio,
+    dims,
+    studioFormatBytes(image.size_bytes),
+    studioFormatDuration(image.duration_ms),
+    studioFormatTime(image.created_at),
+  ].filter(Boolean).join(" · ");
+}
+
+function studioCardHTML(image) {
+  const unavailable = image.storage === "unavailable";
+  const canUseLocally = image.storage === "local"
+    || (!image.storage && String(image.asset_url || "").startsWith("/media/"));
+  const preview = unavailable
+    ? '<div class="studio-card-thumb studio-card-unavailable" role="img" aria-label="图片本地文件不可用">本地图片不可用</div>'
+    : `<a class="studio-card-thumb" href="${escapeHTML(image.asset_url)}" target="_blank" rel="noreferrer" style="${studioThumbStyle(image)}">
+        <img src="${escapeHTML(image.thumb_url || image.asset_url)}" alt="${escapeHTML(image.prompt)}" loading="lazy" />
+      </a>`;
+  return `<figure class="studio-card" data-studio-card="${escapeHTML(image.id)}">
+      ${preview}
+      <figcaption>
+        <p class="studio-card-prompt" title="${escapeHTML(image.prompt)}">${escapeHTML(image.prompt)}</p>
+        <p class="studio-card-meta">${escapeHTML(studioCardMeta(image))}</p>
+        ${(image.quality_warnings || []).map((warning) => `<p class="quality-warning" role="status">⚠ 质检：${escapeHTML(warning)}</p>`).join("")}
+        ${image.localization_warning ? `<p class="quality-warning" role="status">⚠ 存储提示：${escapeHTML(image.localization_warning)}</p>` : ""}
+        <div class="studio-card-actions">
+          ${unavailable ? "" : `<a class="button button-subtle" href="${escapeHTML(image.asset_url)}" download>下载</a>`}
+          <button class="button button-subtle" type="button" data-studio-variant="${escapeHTML(image.id)}">同款再来</button>
+          <button class="button button-subtle" type="button" data-studio-reuse="${escapeHTML(image.id)}">改提示词</button>
+          <button class="button button-subtle" type="button" data-studio-to-shot="${escapeHTML(image.id)}" ${canUseLocally ? "" : 'disabled aria-label="设为关键帧（需要本地保存的图片）"'}>设为关键帧</button>
+          <button class="studio-card-delete" type="button" data-studio-delete="${escapeHTML(image.id)}" aria-label="删除这张图片">删除</button>
+        </div>
+      </figcaption>
+    </figure>`;
+}
+
+function studioExamplesHTML(studio) {
+  if (!studio.examples.length) return "";
+  return `<div class="studio-examples">${studio.examples.map((example) => `
+      <button class="studio-example" type="button" data-studio-example="${escapeHTML(example.prompt)}">
+        <strong>${escapeHTML(example.title)}</strong>
+        <small>${escapeHTML(example.prompt)}</small>
+      </button>`).join("")}</div>`;
+}
+
+function studioGalleryHTML(studio) {
+  if (!studio.loaded && studio.loading) {
+    return '<p class="studio-empty">正在读取作品集…</p>';
+  }
+  if (!studio.images.length) {
+    if (studio.filterPreset !== "all" || studio.search.trim()) {
+      return '<div class="studio-empty"><strong>没有符合条件的图片</strong><p>换个场景筛选，或清空搜索关键词再看看。</p></div>';
+    }
+    return `<div class="studio-empty"><strong>还没有图片</strong>
+      <p>写下第一句需求，选好投放场景，点「生成图片」就开始。可以从这几个例子起步：</p>
+      ${studioExamplesHTML(studio)}</div>`;
+  }
+  return studio.images.map(studioCardHTML).join("");
+}
+
+function studioFiltersHTML(studio) {
+  const chips = [["all", "全部", studio.totalAll]].concat(
+    studio.presets.map((preset) => [preset.id, preset.label, studio.counts[preset.id] || 0])
+  );
+  return chips.map(([id, label, count]) => `<button type="button" data-studio-filter="${escapeHTML(id)}"
+      aria-pressed="${studio.filterPreset === id}">${escapeHTML(label)}<small>${count}</small></button>`).join("");
+}
+
+function studioProviderNote(studio) {
+  if (!studio.provider) return "尚未配置默认图像模型。";
+  if (!studio.provider.ready) {
+    return `图像模型 ${studio.provider.label || studio.provider.profile_id} 还没配置 API Key，请到模型配置里补上。`;
+  }
+  const limit = studio.dailyLimit ? ` · 每日上限 ${studio.dailyLimit} 张` : "";
+  return `当前图像模型：${studio.provider.label || studio.provider.profile_id}（${studio.provider.model_id || ""}）${limit}`;
+}
+
+function studioReferenceChoices(studio) {
+  const items = Array.isArray(studio.images)
+    ? studio.images.filter((item) => (item.storage === "local" || !item.storage)
+      && String(item.asset_url || "").startsWith("/media/")).slice(0, 24)
+    : [];
+  if (studio.referenceId && !items.some((item) => item.id === studio.referenceId)) {
+    studio.referenceId = "";
+  }
+  const options = items.map((item) => {
+    const label = String(item.prompt || "未命名作品").slice(0, 18);
+    return `<option value="${escapeHTML(item.id)}" ${studio.referenceId === item.id ? "selected" : ""}>${escapeHTML(label)}</option>`;
+  }).join("");
+  return `<option value="">不使用参考图</option>${options}`;
+}
+
+function updateStudioReferencePreview() {
+  const studio = studioState();
+  const preview = document.querySelector("#studio-reference-preview");
+  if (!preview) return;
+  const item = (studio.images || []).find((image) => image.id === studio.referenceId
+    && (image.storage === "local" || !image.storage)
+    && String(image.asset_url || "").startsWith("/media/"));
+  if (!item) {
+    preview.hidden = true;
+    preview.removeAttribute("src");
+    return;
+  }
+  preview.src = safeMediaUrl(item.thumb_url || item.asset_url);
+  preview.hidden = false;
+}
+
+function renderImageStudio() {
+  const studio = studioState();
+  state.viewMode = "image-studio";
+  workspace.classList.remove("chat-workspace");
+  document.querySelector("#top-title").textContent = "图片创作";
+  const viewToggle = document.querySelector("#view-toggle");
+  viewToggle.hidden = true;
+  viewToggle.disabled = true;
+  syncModelControl();
+
+  const ratioOptions = (studio.aspectRatios.length ? studio.aspectRatios : Object.keys(STUDIO_RATIO_VALUES))
+    .map((ratio) => `<option value="${escapeHTML(ratio)}" ${studio.ratio === ratio ? "selected" : ""}>${escapeHTML(ratio)}</option>`)
+    .join("");
+  const countOptions = Array.from({ length: Math.max(1, studio.maxBatch) }, (_, index) => index + 1)
+    .map((value) => `<option value="${value}" ${Number(studio.count) === value ? "selected" : ""}>${value} 张</option>`)
+    .join("");
+  const presetChips = studio.presets.map((preset) => `
+      <button class="studio-chip" type="button" data-studio-preset="${escapeHTML(preset.id)}"
+        aria-pressed="${studio.preset === preset.id}">
+        <strong>${escapeHTML(preset.label)}</strong>
+        <small>${escapeHTML(preset.description || "")} · ${escapeHTML(preset.aspect_ratio || "")}</small>
+      </button>`).join("");
+
+  workspace.innerHTML = `<section class="image-screen" aria-labelledby="studio-title">
+    <header class="studio-hero">
+      <p class="section-kicker">图片创作</p>
+      <h1 id="studio-title">一句话，出一套能直接用的图。</h1>
+      <p>电商主图、种草图、广告海报、社媒方图、Banner 一次生成。选好场景和风格，生成的图片进本地媒体库，可下载、可继续迭代。</p>
+    </header>
+
+    <form class="studio-form" id="studio-form">
+      <label class="studio-prompt" for="studio-prompt">
+        <span>要生成什么 <small>⌘/Ctrl + Enter 直接生成</small></span>
+        <textarea id="studio-prompt" rows="3" maxlength="${studio.maxPromptChars}"
+          placeholder="例：白色陶瓷咖啡杯放在大理石台面，旁边散落几颗咖啡豆，柔和侧光，背景干净">${escapeHTML(studio.prompt)}</textarea>
+      </label>
+
+      <fieldset class="studio-presets">
+        <legend>投放场景</legend>
+        <div class="studio-chip-row">${presetChips}</div>
+      </fieldset>
+
+      <div class="studio-row">
+        <label for="studio-style">风格
+          <select id="studio-style">${studio.styles.map((item) => `<option value="${escapeHTML(item.id)}" ${studio.style === item.id ? "selected" : ""}>${escapeHTML(item.label)}</option>`).join("")}</select>
+        </label>
+        <label for="studio-ratio">画幅
+          <select id="studio-ratio"><option value="">跟随场景（推荐）</option>${ratioOptions}</select>
+        </label>
+        <label for="studio-count">数量
+          <select id="studio-count">${countOptions}</select>
+        </label>
+      </div>
+
+      <div class="studio-reference-row">
+        <label for="studio-reference">参考图 <small>Agnes 图像模型会把它一起提交做图生图；不支持图像输入的模型只做本地取色</small>
+          <select id="studio-reference">${studioReferenceChoices(studio)}</select>
+        </label>
+        <img id="studio-reference-preview" class="studio-reference-preview" alt="参考图预览" hidden />
+      </div>
+
+      <div class="studio-actions">
+        <button class="button button-primary" id="studio-generate" type="submit" ${studio.busy ? "disabled" : ""}>${studio.busy ? "正在生成…" : "生成图片"}</button>
+        <button class="button button-subtle" type="button" id="studio-retry-failed" ${(studio.failures || []).length ? "" : "hidden"}>重试失败的 ${(studio.failures || []).length} 张</button>
+        <button class="button button-subtle" type="button" id="studio-resolve-uncertain" ${studio.uncertainSubmissionPending ? "" : "hidden"}>已核对，不再重试</button>
+        <span class="studio-note${studio.noteError ? " is-error" : ""}" role="status" id="studio-note">${escapeHTML(studio.note || studioProviderNote(studio))}</span>
+      </div>
+    </form>
+
+    <section class="studio-gallery-section" aria-labelledby="studio-gallery-title">
+      <header class="studio-gallery-heading">
+        <h2 id="studio-gallery-title">作品集</h2>
+        <div class="studio-gallery-tools">
+          <label class="studio-search" for="studio-search"><span class="sr-only">搜索作品</span>
+            <input id="studio-search" type="search" placeholder="搜索提示词、场景或风格" value="${escapeHTML(studio.search)}" /></label>
+          <span id="studio-gallery-count"></span>
+        </div>
+      </header>
+      <div class="studio-filters" id="studio-filters" role="group" aria-label="按场景筛选"></div>
+      <div class="studio-gallery" id="studio-gallery">${studioGalleryHTML(studio)}</div>
+      <button class="button button-subtle studio-more" id="studio-load-more" type="button" hidden>加载更多</button>
+    </section>
+  </section>`;
+  updateStudioGalleryRegion();
+}
+
+function updateStudioGalleryRegion() {
+  const studio = studioState();
+  const gallery = document.querySelector("#studio-gallery");
+  if (!gallery) return;
+  gallery.innerHTML = studioGalleryHTML(studio);
+  const filters = document.querySelector("#studio-filters");
+  if (filters) filters.innerHTML = studioFiltersHTML(studio);
+  const count = document.querySelector("#studio-gallery-count");
+  if (count) {
+    const filtering = studio.filterPreset !== "all" || studio.search.trim();
+    count.textContent = studio.totalAll
+      ? (filtering ? `筛出 ${studio.total} 张 / 共 ${studio.totalAll} 张` : `共 ${studio.totalAll} 张`)
+      : "";
+  }
+  const more = document.querySelector("#studio-load-more");
+  if (more) more.hidden = studio.nextOffset == null;
+  const reference = document.querySelector("#studio-reference");
+  if (reference) {
+    reference.innerHTML = studioReferenceChoices(studio);
+    updateStudioReferencePreview();
+  }
+}
+
+function studioQueryString(studio, extra = {}) {
+  const params = new URLSearchParams({ limit: "30" });
+  if (studio.filterPreset !== "all") params.set("preset", studio.filterPreset);
+  const needle = studio.search.trim();
+  if (needle) params.set("q", needle);
+  if (extra.offset != null) params.set("offset", String(extra.offset));
+  return params.toString();
+}
+
+function applyStudioListing(studio, listed, { append = false } = {}) {
+  studio.images = append ? studio.images.concat(listed.images || []) : (listed.images || []);
+  studio.nextOffset = listed.next_offset;
+  studio.total = listed.total || 0;
+  studio.totalAll = listed.total_all || 0;
+  studio.counts = listed.counts || {};
+  studio.loaded = true;
+}
+
+async function loadStudioGallery({ append = false, silent = false } = {}) {
+  const studio = studioState();
+  studio.loading = true;
+  if (!silent) updateStudioGalleryRegion();
+  try {
+    const listed = await api(`/api/images?${studioQueryString(studio, { offset: append ? studio.nextOffset : null })}`);
+    applyStudioListing(studio, listed, append);
+    studio.noteError = false;
+  } catch (error) {
+    studio.note = error.message;
+    studio.noteError = true;
+    showStudioNote();
+  } finally {
+    studio.loading = false;
+  }
+  updateStudioGalleryRegion();
+}
+
+function showStudioNote() {
+  const studio = studioState();
+  const note = document.querySelector("#studio-note");
+  if (!note) return;
+  note.textContent = studio.note || studioProviderNote(studio);
+  note.classList.toggle("is-error", Boolean(studio.noteError));
+  const retry = document.querySelector("#studio-retry-failed");
+  if (retry) {
+    const pending = (studio.failures || []).length;
+    retry.hidden = pending === 0;
+    retry.textContent = `重试失败的 ${pending} 张`;
+  }
+  const resolveUncertain = document.querySelector("#studio-resolve-uncertain");
+  if (resolveUncertain) resolveUncertain.hidden = !studio.uncertainSubmissionPending;
+}
+
+async function refreshImageStudio() {
+  const studio = studioState();
+  studio.loading = true;
+  if (!studio.loaded) renderImageStudio();
+  try {
+    const described = await api("/api/images/presets");
+    studio.presets = described.presets || [];
+    studio.styles = described.styles || [];
+    studio.aspectRatios = described.aspect_ratios || [];
+    studio.examples = described.examples || [];
+    studio.provider = described.provider || null;
+    studio.maxBatch = described.max_batch || 4;
+    studio.maxPromptChars = described.max_prompt_chars || 1200;
+    studio.dailyLimit = described.daily_media_limit || 0;
+    studio.uncertainSubmissionPending = Boolean(described.uncertain_submission_pending);
+    const listed = await api(`/api/images?${studioQueryString(studio)}`);
+    applyStudioListing(studio, listed);
+    studio.note = studio.uncertainSubmissionPending
+      ? "上一次图片生成状态不确定。先核对供应商任务与账单；平台已阻止新的供应商请求。"
+      : "";
+    studio.noteError = studio.uncertainSubmissionPending;
+  } catch (error) {
+    studio.note = error.message;
+    studio.noteError = true;
+  } finally {
+    studio.loading = false;
+  }
+  renderImageStudio();
+}
+
+async function showImageStudio() {
+  if (!(await ensureCanvasSavedBeforeNavigation())) return;
+  clearPendingUploads();
+  state.project = null;
+  state.viewStage = null;
+  state.chatMessages = [];
+  state.chatHasMore = false;
+  state.chatHistoryCursor = null;
+  state.chatLoadingOlder = false;
+  showNotice("");
+  renderImageStudio();
+  renderProjects();
+  await refreshImageStudio();
+}
+
+function startStudioTimer() {
+  clearInterval(studioTimer);
+  const tick = () => {
+    const studio = studioState();
+    if (!studio.busy) return;
+    const note = document.querySelector("#studio-note");
+    if (!note) return;
+    const seconds = Math.max(0, Math.floor((Date.now() - (studio.busyStartedAt || Date.now())) / 1000));
+    note.textContent = `正在生成，已等 ${seconds} 秒（单张通常十几秒）…`;
+    note.classList.remove("is-error");
+  };
+  tick();
+  studioTimer = setInterval(tick, 1000);
+}
+
+function stopStudioTimer() {
+  clearInterval(studioTimer);
+  studioTimer = null;
+}
+
+function setStudioBusy(busy) {
+  const studio = studioState();
+  studio.busy = busy;
+  studio.busyStartedAt = busy ? Date.now() : null;
+  const button = document.querySelector("#studio-generate");
+  if (button) {
+    button.disabled = busy;
+    button.textContent = busy ? "正在生成…" : "生成图片";
+  }
+  if (busy) startStudioTimer();
+  else stopStudioTimer();
+}
+
+async function generateStudioImages(overrides = {}) {
+  const studio = studioState();
+  const promptField = document.querySelector("#studio-prompt");
+  const prompt = String(overrides.prompt ?? promptField?.value ?? "").trim();
+  if (prompt.length < 2) {
+    studio.note = "请先写下要生成什么，至少两个字。";
+    studio.noteError = true;
+    showStudioNote();
+    promptField?.focus();
+    return;
+  }
+  if (studio.busy) return;
+  let confirmUncertain = false;
+  if (studio.uncertainSubmissionPending) {
+    confirmUncertain = window.confirm(
+      "上一次图片生成状态不确定。请先核对供应商任务与账单；如果尚未核对，请取消。\n\n确认后会发起新的生成请求，不能撤销供应商已接受的任务。"
+    );
+    if (!confirmUncertain) return;
+  }
+  studio.prompt = prompt;
+  if (promptField && promptField.value !== prompt) promptField.value = prompt;
+  studio.note = "";
+  studio.noteError = false;
+  setStudioBusy(true);
+  try {
+    const payload = {
+      prompt,
+      preset: overrides.preset || studio.preset,
+      style: overrides.style || studio.style,
+      aspect_ratio: overrides.ratio || studio.ratio || null,
+      count: Number(overrides.count || studio.count) || 1,
+      reference_image_id: (overrides.referenceId ?? studio.referenceId) || null,
+      confirm_uncertain: confirmUncertain,
+    };
+    const created = await api("/api/images/generate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+    const images = created.images || [];
+    const failures = created.failures || [];
+    studio.failures = failures;
+    studio.lastRequest = payload;
+    studio.uncertainSubmissionPending = Boolean(created.uncertain_submission_pending);
+    if (studio.uncertainSubmissionPending) {
+      studio.note = images.length
+        ? `已生成 ${images.length} 张；另有图片请求状态不确定。平台已暂停后续提交，请先核对供应商任务与账单。`
+        : "图片生成状态不确定。平台已暂停后续请求，请先核对供应商任务与账单。";
+      studio.noteError = true;
+    } else {
+      studio.note = images.length
+        ? (failures.length
+            ? `已生成 ${images.length} 张，${failures.length} 张失败（${failures[0].error}）。成功的已存进作品集，可稍后重试。`
+            : `已生成 ${images.length} 张，存进本地作品集（${studioFormatDuration(images[0].duration_ms) || "几十秒"}）。`)
+        : "已提交生成。";
+      studio.noteError = images.length === 0;
+    }
+    // 生成后回到「全部」并清空搜索，保证新图一定可见
+    studio.filterPreset = "all";
+    studio.search = "";
+    const listed = await api(`/api/images?${studioQueryString(studio)}`);
+    applyStudioListing(studio, listed);
+    updateStudioGalleryRegion();
+  } catch (error) {
+    if (error.status === 409 && String(error.message).includes("图片生成状态不确定")) {
+      studio.uncertainSubmissionPending = true;
+    }
+    studio.note = error.message;
+    studio.noteError = true;
+  } finally {
+    setStudioBusy(false);
+    showStudioNote();
+  }
+}
+
+async function resolveStudioUncertainty() {
+  const studio = studioState();
+  if (!studio.uncertainSubmissionPending) return;
+  const confirmed = window.confirm(
+    "仅在你已核对供应商任务与账单，并确定不需要重新提交时继续。此操作只解除本机重试保护，不会取消供应商任务。"
+  );
+  if (!confirmed) return;
+  try {
+    const result = await api("/api/images/uncertain/resolve", { method: "POST", body: "{}" });
+    studio.uncertainSubmissionPending = Boolean(result.uncertain_submission_pending);
+    studio.note = "已记录核对结果；平台不会自动重试。之后的新生成仍需你主动提交。";
+    studio.noteError = false;
+  } catch (error) {
+    studio.note = error.message;
+    studio.noteError = true;
+  }
+  showStudioNote();
+}
+
+async function deleteStudioImage(imageId) {
+  const studio = studioState();
+  try {
+    await api(`/api/images/${encodeURIComponent(imageId)}`, { method: "DELETE" });
+    studio.images = studio.images.filter((image) => image.id !== imageId);
+    studio.total = Math.max(0, studio.total - 1);
+    studio.totalAll = Math.max(0, studio.totalAll - 1);
+    studio.note = "已删除这张图片。";
+    studio.noteError = false;
+    const listed = await api(`/api/images?${studioQueryString(studio)}`);
+    applyStudioListing(studio, listed);
+  } catch (error) {
+    studio.note = error.message;
+    studio.noteError = true;
+  }
+  updateStudioGalleryRegion();
+  showStudioNote();
+}
+
+function studioImageById(imageId) {
+  return studioState().images.find((image) => image.id === imageId) || null;
+}
+
+function retryFailedStudioImages() {
+  const studio = studioState();
+  const pending = (studio.failures || []).length;
+  if (!pending) return;
+  const last = studio.lastRequest || {};
+  generateStudioImages({
+    prompt: last.prompt ?? studio.prompt,
+    preset: last.preset,
+    style: last.style,
+    ratio: last.aspect_ratio ?? undefined,
+    referenceId: last.reference_image_id ?? undefined,
+    count: pending,
+  });
+}
+
+function bindImageStudioEvents() {
+  workspace.addEventListener("submit", (event) => {
+    if (event.target.id !== "studio-form") return;
+    event.preventDefault();
+    generateStudioImages();
+  });
+
+  workspace.addEventListener("keydown", (event) => {
+    if (event.target.id !== "studio-prompt") return;
+    if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+      event.preventDefault();
+      generateStudioImages();
+    }
+  });
+
+  workspace.addEventListener("input", (event) => {
+    const studio = studioState();
+    if (event.target.id === "studio-prompt") studio.prompt = event.target.value;
+    if (event.target.id === "studio-search") {
+      studio.search = event.target.value;
+      clearTimeout(studioSearchTimer);
+      studioSearchTimer = setTimeout(() => loadStudioGallery(), 350);
+    }
+  });
+
+  workspace.addEventListener("change", (event) => {
+    const studio = studioState();
+    if (event.target.id === "studio-style") studio.style = event.target.value;
+    if (event.target.id === "studio-ratio") studio.ratio = event.target.value;
+    if (event.target.id === "studio-count") studio.count = Number(event.target.value);
+    if (event.target.id === "studio-reference") {
+      studio.referenceId = event.target.value;
+      updateStudioReferencePreview();
+    }
+  });
+
+  workspace.addEventListener("click", (event) => {
+    const studio = studioState();
+    const preset = event.target.closest("[data-studio-preset]");
+    if (preset) {
+      studio.preset = preset.dataset.studioPreset;
+      studio.ratio = "";
+      renderImageStudio();
+      return;
+    }
+    const filter = event.target.closest("[data-studio-filter]");
+    if (filter) {
+      studio.filterPreset = filter.dataset.studioFilter;
+      loadStudioGallery();
+      return;
+    }
+    const example = event.target.closest("[data-studio-example]");
+    if (example) {
+      studio.prompt = example.dataset.studioExample || "";
+      const field = document.querySelector("#studio-prompt");
+      if (field) {
+        field.value = studio.prompt;
+        field.focus();
+      }
+      return;
+    }
+    const variant = event.target.closest("[data-studio-variant]");
+    if (variant) {
+      const image = studioImageById(variant.dataset.studioVariant);
+      if (image) {
+        generateStudioImages({
+          prompt: image.prompt,
+          preset: image.preset,
+          style: image.style,
+          ratio: image.aspect_ratio,
+        });
+      }
+      return;
+    }
+    const reuse = event.target.closest("[data-studio-reuse]");
+    if (reuse) {
+      const image = studioImageById(reuse.dataset.studioReuse);
+      if (image) {
+        studio.prompt = image.prompt;
+        studio.preset = image.preset;
+        studio.style = image.style;
+        studio.ratio = image.aspect_ratio;
+        renderImageStudio();
+        document.querySelector("#studio-prompt")?.focus();
+      }
+      return;
+    }
+    const toShot = event.target.closest("[data-studio-to-shot]");
+    if (toShot) {
+      openStudioShotDialog(toShot.dataset.studioToShot);
+      return;
+    }
+    const remove = event.target.closest("[data-studio-delete]");
+    if (remove) {
+      deleteStudioImage(remove.dataset.studioDelete);
+      return;
+    }
+    if (event.target.closest("#studio-retry-failed")) {
+      retryFailedStudioImages();
+      return;
+    }
+    if (event.target.closest("#studio-resolve-uncertain")) {
+      resolveStudioUncertainty();
+      return;
+    }
+    if (event.target.closest("#studio-load-more")) {
+      loadStudioGallery({ append: true });
+    }
+  });
+  document.querySelector("#studio-shot-project")?.addEventListener("change", studioShotProjectChanged);
+  document.querySelector("#studio-shot-form")?.addEventListener("submit", confirmStudioShotImport);
+  document.querySelector("#studio-shot-cancel")?.addEventListener("click", () => studioShotDialog.close());
+}
+
+const studioShotDialog = document.querySelector("#studio-shot-dialog");
+let studioShotImageId = null;
+let studioShotProjects = [];
+
+function fillStudioShotShots(project) {
+  const select = document.querySelector("#studio-shot-shot");
+  const shots = project?.workflow?.video?.shots;
+  const list = Array.isArray(shots) ? shots : [];
+  select.innerHTML = list.length
+    ? list.map((shot) => `<option value="${escapeHTML(shot.shot_id)}">${escapeHTML(shot.shot_id)}${shot.description ? " · " + escapeHTML(String(shot.description).slice(0, 18)) : ""}</option>`).join("")
+    : '<option value="">该项目还没有镜头</option>';
+  select.disabled = !list.length;
+  document.querySelector("#studio-shot-confirm").disabled = !list.length;
+  document.querySelector("#studio-shot-note").textContent = list.length
+    ? "导入会创建新的关键帧版本，仍需在该镜头里人工确认后才能用于视频。"
+    : "这个项目还没有镜头；请先在创作流程里生成分镜。";
+}
+
+async function openStudioShotDialog(imageId) {
+  studioShotImageId = imageId;
+  const note = document.querySelector("#studio-shot-note");
+  const projectSelect = document.querySelector("#studio-shot-project");
+  projectSelect.disabled = true;
+  document.querySelector("#studio-shot-confirm").disabled = true;
+  note.textContent = "正在读取项目…";
+  if (!studioShotDialog.open) studioShotDialog.showModal();
+  try {
+    const listed = await api("/api/projects?view=summary");
+    studioShotProjects = (Array.isArray(listed) ? listed : []).filter((project) => !project.archived);
+    if (!studioShotProjects.length) {
+      projectSelect.innerHTML = '<option value="">没有可用的项目</option>';
+      note.textContent = "先创建一个创作流程，再回来导入关键帧。";
+      return;
+    }
+    projectSelect.disabled = false;
+    projectSelect.innerHTML = studioShotProjects
+      .map((project) => `<option value="${escapeHTML(project.id)}">${escapeHTML(project.title || project.id)}</option>`)
+      .join("");
+    // 默认选已有镜头阶段的视频项目，省掉手动翻找
+    const preferred = studioShotProjects.find((project) => project.active_stage === "video")
+      || studioShotProjects[0];
+    projectSelect.value = preferred.id;
+    const full = await api(`/api/projects/${encodeURIComponent(preferred.id)}`);
+    projectSelect.dataset.updatedAt = full.updated_at || "";
+    fillStudioShotShots(full);
+  } catch (error) {
+    note.textContent = error.message;
+  }
+}
+
+async function studioShotProjectChanged() {
+  const projectSelect = document.querySelector("#studio-shot-project");
+  const note = document.querySelector("#studio-shot-note");
+  const projectId = projectSelect.value;
+  if (!projectId) return;
+  note.textContent = "正在读取镜头…";
+  try {
+    const full = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+    projectSelect.dataset.updatedAt = full.updated_at || "";
+    fillStudioShotShots(full);
+  } catch (error) {
+    note.textContent = error.message;
+  }
+}
+
+async function confirmStudioShotImport(event) {
+  event.preventDefault();
+  const projectSelect = document.querySelector("#studio-shot-project");
+  const shotSelect = document.querySelector("#studio-shot-shot");
+  const button = document.querySelector("#studio-shot-confirm");
+  const note = document.querySelector("#studio-shot-note");
+  if (!studioShotImageId || !projectSelect.value || !shotSelect.value) return;
+  button.disabled = true;
+  note.textContent = "正在导入…";
+  try {
+    await api(
+      `/api/projects/${encodeURIComponent(projectSelect.value)}/shots/${encodeURIComponent(shotSelect.value)}/image/from-studio`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          image_id: studioShotImageId,
+          expected_updated_at: projectSelect.dataset.updatedAt || null,
+        }),
+      },
+    );
+    studioShotDialog.close();
+    showNotice(`已导入为 ${shotSelect.value} 的关键帧；请到该镜头检查并确认后再生视频。`, false);
+  } catch (error) {
+    note.textContent = error.message;
+    showNotice(error.message, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function seriesAssetKindLabel(kind) {
   return ({ character: "人物", location: "场景", prop: "道具" })[kind] || "资产";
 }
 
 async function refreshSeries() {
   state.series = await api("/api/series");
+}
+
+async function refreshBrandKits() {
+  state.brandKits = await api("/api/brand-kits");
+}
+
+async function showBrandKitLibrary() {
+  if (!(await ensureCanvasSavedBeforeNavigation())) return;
+  clearPendingUploads();
+  state.project = null;
+  state.viewStage = null;
+  state.chatMessages = [];
+  state.chatHasMore = false;
+  state.chatHistoryCursor = null;
+  state.chatLoadingOlder = false;
+  showNotice("");
+  try {
+    await refreshBrandKits();
+    renderBrandKitLibrary();
+    renderProjects();
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+function brandKitFactsText(kit) {
+  return (kit?.facts || []).map((fact) => `${fact.claim} | ${fact.source_url} | ${fact.confirmed_by_user ? "已核验" : "未核验"}`).join("\n");
+}
+
+function brandKitFormMarkup(kit = null) {
+  const prefix = kit ? `brand-kit-${kit.id}` : "new-brand-kit";
+  const facts = brandKitFactsText(kit);
+  const logoUrl = kit?.logo_asset?.asset_url ? safeMediaUrl(kit.logo_asset.asset_url) : "";
+  return `<form class="series-form brand-kit-form" data-brand-kit-form ${kit ? `data-brand-kit-id="${escapeHTML(kit.id)}"` : ""}>
+    <h2>${kit ? "编辑品牌资料包" : "建立品牌资料包"}</h2>
+    <label for="${prefix}-name">品牌名称<input id="${prefix}-name" name="name" required maxlength="120" value="${escapeHTML(kit?.name || "")}" placeholder="例如：星火 API 网关" /></label>
+    <label for="${prefix}-website">官网地址<input id="${prefix}-website" name="website_url" type="url" maxlength="2000" value="${escapeHTML(kit?.website_url || "")}" placeholder="https://example.com" /></label>
+    <label for="${prefix}-positioning">品牌定位<textarea id="${prefix}-positioning" name="positioning" maxlength="2000" rows="2" placeholder="产品是什么、为谁解决什么问题；避免未经证实的承诺。">${escapeHTML(kit?.positioning || "")}</textarea></label>
+    <label for="${prefix}-voice">表达语气<textarea id="${prefix}-voice" name="voice_style" maxlength="1200" rows="2" placeholder="例如：专业、直接、克制；避免夸张承诺。">${escapeHTML(kit?.voice_style || "")}</textarea></label>
+    <label for="${prefix}-visual">视觉规范<textarea id="${prefix}-visual" name="visual_guidelines" maxlength="2000" rows="2" placeholder="品牌色、字体或影像方向；不要把抽象示意图伪装为真实界面。">${escapeHTML(kit?.visual_guidelines || "")}</textarea></label>
+    <label for="${prefix}-facts">产品事实、来源与核验状态<textarea id="${prefix}-facts" name="facts_text" maxlength="24000" rows="5" placeholder="每行：事实 | https://来源地址 | 已核验/未核验。仅明确标记“已核验”的事实会进入生成提示。">${escapeHTML(facts)}</textarea></label>
+    <p class="form-note">来源由你提供，系统不会自动抓取或核验网页。每条事实都必须附 HTTPS 来源；未核验内容会保留在资料包中，但不作为已知产品事实传给生成模型。</p>
+    ${kit ? `<div class="brand-kit-logo-tools"><label for="${prefix}-logo">官方 Logo（PNG / JPEG / WebP，≤ 5 MiB）<input id="${prefix}-logo" type="file" accept="image/png,image/jpeg,image/webp" data-brand-logo-file /></label><button class="button button-subtle" type="button" data-upload-brand-logo aria-label="上传 ${escapeHTML(kit.name)} 官方 Logo" disabled>上传 Logo</button>${logoUrl ? `<img src="${logoUrl}" alt="${escapeHTML(kit.name)} 官方 Logo 参考" loading="lazy">` : "<span>尚未上传 Logo。</span>"}</div>` : ""}
+    ${kit ? `<label class="brand-kit-archive-toggle" for="${prefix}-archived"><input id="${prefix}-archived" name="archived" type="checkbox" ${kit.archived ? "checked" : ""}> 归档资料包（可恢复，不会删除历史项目快照）</label>` : ""}
+    <p class="series-form-status" data-brand-kit-status role="status" aria-live="polite"></p>
+    <div class="series-form-actions"><button class="button button-primary" type="submit" ${kit ? `aria-label="保存 ${escapeHTML(kit.name)} 品牌资料包"` : ""}>${kit ? "保存资料包" : "创建资料包"}</button></div>
+  </form>`;
+}
+
+function renderBrandKitLibrary() {
+  state.viewMode = "brand-kit-library";
+  workspace.classList.remove("chat-workspace");
+  document.querySelector("#top-title").textContent = "品牌资料";
+  const viewToggle = document.querySelector("#view-toggle");
+  viewToggle.hidden = true;
+  viewToggle.disabled = true;
+  syncModelControl();
+  const activeKits = state.brandKits.filter((kit) => !kit.archived);
+  const archivedKits = state.brandKits.filter((kit) => kit.archived);
+  workspace.innerHTML = `<section class="series-screen brand-kit-screen">
+    <header class="series-heading"><div><p class="section-kicker">营销内容 · 可复用品牌事实</p><h1>品牌资料包</h1>
+      <p>集中维护品牌定位、表达语气、视觉规范、官方 Logo 和带来源的产品事实。关联项目时会保存不可变快照；资料包变更不会静默修改旧项目。此处不会调用模型或媒体供应商。</p></div>
+      <div class="series-heading-tools"><button class="button button-primary" type="button" id="show-brand-kit-create" aria-expanded="false" aria-controls="brand-kit-create-container">新建品牌资料</button></div></header>
+    <div id="brand-kit-create-container" class="brand-kit-create-container" hidden>${brandKitFormMarkup()}</div>
+    ${activeKits.length ? `<div class="brand-kit-list">${activeKits.map((kit) => `<details class="brand-kit-detail"><summary><strong>${escapeHTML(kit.name)}</strong><span>${escapeHTML(kit.website_url || "未填写官网")} · v${escapeHTML(kit.version)} · ${kit.revision_count || 0} 个旧版本</span></summary>${brandKitFormMarkup(kit)}</details>`).join("")}</div>` : `<div class="series-empty"><span class="series-empty-mark" aria-hidden="true">◇</span><h2>还没有品牌资料包</h2><p>先添加可引用的来源和品牌规范，再在新项目或现有营销项目中关联。</p><button class="button button-subtle" type="button" id="brand-kit-empty-create" aria-expanded="false" aria-controls="brand-kit-create-container">建立第一个资料包</button></div>`}
+    ${archivedKits.length ? `<section class="brand-kit-archived"><h2>已归档</h2><ul>${archivedKits.map((kit) => `<li><span>${escapeHTML(kit.name)} · v${escapeHTML(kit.version)}</span><button class="button button-subtle" type="button" data-restore-brand-kit="${escapeHTML(kit.id)}" aria-label="恢复 ${escapeHTML(kit.name)} 品牌资料包">恢复</button></li>`).join("")}</ul></section>` : ""}
+  </section>`;
+  const createContainer = workspace.querySelector("#brand-kit-create-container");
+  const openCreate = () => {
+    createContainer.hidden = false;
+    workspace.querySelectorAll('[aria-controls="brand-kit-create-container"]').forEach((button) => {
+      button.setAttribute("aria-expanded", "true");
+    });
+    createContainer.querySelector('[name="name"]').focus();
+  };
+  workspace.querySelector("#show-brand-kit-create")?.addEventListener("click", openCreate);
+  workspace.querySelector("#brand-kit-empty-create")?.addEventListener("click", openCreate);
+  workspace.querySelectorAll("[data-brand-kit-form]").forEach((form) => form.addEventListener("submit", saveBrandKitForm));
+  workspace.querySelectorAll("[data-brand-logo-file]").forEach((input) => input.addEventListener("change", () => {
+    const form = input.closest("[data-brand-kit-form]");
+    const uploadButton = form?.querySelector("[data-upload-brand-logo]");
+    if (uploadButton) uploadButton.disabled = !input.files?.[0];
+  }));
+  workspace.querySelectorAll("[data-upload-brand-logo]").forEach((button) => button.addEventListener("click", () => uploadBrandKitLogo(button)));
+  workspace.querySelectorAll("[data-restore-brand-kit]").forEach((button) => button.addEventListener("click", () => restoreBrandKit(button.dataset.restoreBrandKit)));
+}
+
+function parseBrandKitFacts(value) {
+  return String(value || "").split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
+    const parts = line.split("|").map((part) => part.trim());
+    const marker = parts.length >= 3 ? parts.pop() : "未核验";
+    const source_url = parts.pop() || "";
+    const claim = parts.join(" | ").trim();
+    if (!claim || !source_url) throw new Error("产品事实格式错误：每行请填写“事实 | HTTPS 来源 | 已核验/未核验”。");
+    return { claim, source_url, confirmed_by_user: marker === "已核验" };
+  });
+}
+
+async function saveBrandKitForm(event) {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = form.querySelector("[data-brand-kit-status]");
+  const submit = form.querySelector('[type="submit"]');
+  const values = new FormData(form);
+  const kitId = form.dataset.brandKitId;
+  const archived = form.querySelector('[name="archived"]')?.checked;
+  let payload;
+  try {
+    if (kitId && state.brandKits.find((kit) => kit.id === kitId)?.archived && archived) {
+      throw new Error("请先使用归档列表中的“恢复”按钮，再编辑资料内容。");
+    }
+    payload = {
+      name: String(values.get("name") || "").trim(),
+      website_url: String(values.get("website_url") || "").trim(),
+      positioning: String(values.get("positioning") || "").trim(),
+      voice_style: String(values.get("voice_style") || "").trim(),
+      visual_guidelines: String(values.get("visual_guidelines") || "").trim(),
+      facts: parseBrandKitFacts(values.get("facts_text")),
+    };
+    if (kitId) {
+      const existingKit = state.brandKits.find((kit) => kit.id === kitId);
+      if (!existingKit) throw new Error("找不到当前品牌资料包，请刷新列表后重试。");
+      payload.archived = Boolean(archived);
+      payload.expected_updated_at = existingKit.updated_at;
+    }
+  } catch (error) {
+    status.textContent = error.message;
+    return;
+  }
+  submit.disabled = true;
+  status.textContent = "正在保存品牌资料…";
+  try {
+    const result = await api(kitId ? `/api/brand-kits/${encodeURIComponent(kitId)}` : "/api/brand-kits", {
+      method: kitId ? "PUT" : "POST", body: JSON.stringify(payload),
+    });
+    await refreshBrandKits();
+    renderBrandKitLibrary();
+    showNotice(kitId ? `品牌资料已保存为 v${result.version}；已关联项目仍使用原快照。` : "品牌资料包已创建。", false);
+  } catch (error) {
+    status.textContent = error.message;
+    submit.disabled = false;
+  }
+}
+
+async function uploadBrandKitLogo(button) {
+  const form = button.closest("[data-brand-kit-form]");
+  const kitId = form?.dataset.brandKitId;
+  const input = form?.querySelector("[data-brand-logo-file]");
+  const file = input?.files?.[0];
+  if (!kitId || !file) return;
+  if (file.size > 5 * 1024 * 1024) {
+    showNotice("品牌 Logo 不能超过 5 MiB。", true);
+    return;
+  }
+  button.disabled = true;
+  const kit = state.brandKits.find((item) => item.id === kitId);
+  if (!kit) {
+    showNotice("找不到当前品牌资料包，请刷新列表后重试。", true);
+    return;
+  }
+  const data = new FormData();
+  data.append("file", file);
+  data.append("expected_updated_at", kit.updated_at);
+  try {
+    const response = await fetch(`/api/brand-kits/${encodeURIComponent(kitId)}/logo`, { method: "POST", body: data });
+    const result = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(result.detail || `Logo 上传失败（${response.status}）`);
+    await refreshBrandKits();
+    renderBrandKitLibrary();
+    showNotice("官方 Logo 已保存为新的资料包版本；不会自动合成到视频。", false);
+  } catch (error) {
+    button.disabled = false;
+    showNotice(error.message, true);
+  }
+}
+
+async function restoreBrandKit(brandKitId) {
+  const button = workspace.querySelector(`[data-restore-brand-kit="${CSS.escape(brandKitId)}"]`);
+  if (button) button.disabled = true;
+  try {
+    const kit = state.brandKits.find((item) => item.id === brandKitId);
+    if (!kit) throw new Error("找不到当前品牌资料包，请刷新列表后重试。");
+    await api(`/api/brand-kits/${encodeURIComponent(brandKitId)}`, {
+      method: "PUT", body: JSON.stringify({ archived: false, expected_updated_at: kit.updated_at }),
+    });
+    await refreshBrandKits();
+    renderBrandKitLibrary();
+    showNotice("品牌资料包已恢复。", false);
+  } catch (error) {
+    if (button) button.disabled = false;
+    showNotice(error.message, true);
+  }
 }
 
 async function showSeriesLibrary() {
@@ -2540,7 +4904,8 @@ async function uploadSeriesAssetMedia(seriesId, assetId, button) {
 }
 
 async function refreshProjects() {
-  state.projects = await api("/api/projects");
+  // 侧栏只渲染标题/阶段，用摘要视图把正文与介质元数据留在服务端
+  state.projects = await api("/api/projects?view=summary");
   renderProjects();
 }
 
@@ -2574,8 +4939,12 @@ async function saveProjectTitle(event) {
     if (state.project?.id === project.id) {
       state.project = project;
       document.querySelector("#top-title").textContent = project.title;
-      if (state.viewMode === "records") renderProductionRecords();
       if (state.viewMode === "record-detail") renderProductionRecordDetail(project);
+    }
+    if (state.viewMode === "records") {
+      const item = recordQueryState().items.find((entry) => entry.id === project.id);
+      if (item) item.title = project.title;
+      paintRecords();
     }
     renameDialog.close();
     renderProjects();
@@ -2819,11 +5188,34 @@ function loadNovelRevision(chapterId, revisionId) {
   showNotice("历史章节已载入编辑区；保存后才会替换当前内容。", false);
 }
 
+async function saveProjectBrandKit() {
+  if (!state.project) return;
+  const select = workspace.querySelector("#project-brand-kit-select");
+  const button = workspace.querySelector("#apply-project-brand-kit");
+  if (!select || !button) return;
+  button.disabled = true;
+  try {
+    state.project = await api(`/api/projects/${encodeURIComponent(state.project.id)}/brand-kit`, {
+      method: "PUT",
+      body: JSON.stringify({ brand_kit_id: select.value || null, expected_updated_at: state.project.updated_at }),
+    });
+    await refreshBrandKits();
+    renderProject();
+    showNotice(state.project.brand_kit_snapshot
+      ? `已固定使用「${state.project.brand_kit_snapshot.name}」v${state.project.brand_kit_snapshot.version}。`
+      : "已移除项目品牌资料关联。", false);
+  } catch (error) {
+    button.disabled = false;
+    showNotice(error.message, true);
+  }
+}
+
 async function openProject(projectId) {
   if (!(await ensureCanvasSavedBeforeNavigation())) return;
   try {
     if (state.project?.id !== projectId) clearPendingUploads();
     state.project = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+    state.returnToProductionCanvasProjectId = null;
     state.activeSeriesAssets = [];
     if (state.project.series_id) {
       try {
@@ -2849,6 +5241,7 @@ async function createProject(event) {
   const payload = Object.fromEntries(formData.entries());
   payload.duration_seconds = Number(payload.duration_seconds);
   payload.model = state.selectedModel || state.config.default_model;
+  if (!payload.brand_kit_id) delete payload.brand_kit_id;
   if (!payload.series_id) {
     delete payload.series_id;
     delete payload.episode_number;
@@ -2876,6 +5269,20 @@ async function createProject(event) {
 
 async function requestGenerateStage() {
   const item = state.project.workflow[state.project.active_stage];
+  const uncertainLegacyVideo = state.project.active_stage === "video" &&
+    !item?.shots?.length &&
+    ["failed", "interrupted", "stalled", "timed_out", "submitting", "generating", "uncertain"].includes(item?.status);
+  if (uncertainLegacyVideo) {
+    const confirmed = await confirmInApp({
+      title: "视频供应商结果未知，确认重新提交？",
+      message: "请先核查供应商控制台或账单。确认只表示你核查后仍接受重新提交；它不会取消旧任务，也不能证明旧任务失败，可能产生重复费用。",
+      confirmLabel: "核对后重新提交",
+      cancelLabel: "暂不重试",
+    });
+    if (!confirmed) return;
+    generateStage(true);
+    return;
+  }
   if (item?.content) {
     const regenerate = await confirmInApp({
       title: "重新生成草稿？",
@@ -2908,7 +5315,7 @@ async function rollbackStage() {
   }
 }
 
-async function generateStage() {
+async function generateStage(confirmUncertain = false) {
   const stage = state.project.active_stage;
   const button = document.querySelector("#generate-stage, #regenerate-stage");
   if (button) {
@@ -2918,7 +5325,7 @@ async function generateStage() {
   showNotice("正在生成内容，请稍候。", false);
   try {
     state.project = await api(`/api/projects/${state.project.id}/generate/${stage}`, {
-      method: "POST", body: JSON.stringify({ model: modelSelect.value }),
+      method: "POST", body: JSON.stringify({ model: modelSelect.value, confirm_uncertain: confirmUncertain }),
     });
     state.viewStage = stage;
     const validationError = state.project.workflow?.[stage]?.validation_error;
@@ -2970,14 +5377,118 @@ async function manageVideoJob(shotId, action) {
   }
 }
 
+async function reconcileVideoJob(shotId) {
+  const projectId = state.project.id;
+  const button = [...workspace.querySelectorAll("[data-shot-action='reconcile-video']")]
+    .find((item) => item.dataset.shotId === shotId);
+  if (button) button.disabled = true;
+  showNotice(`正在向供应商核对 ${shotId} 的任务状态…（不会重新提交）`, false);
+  try {
+    const result = await api(
+      `/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/video/reconcile`,
+      { method: "POST" },
+    );
+    state.project = result.project;
+    await refreshProjects();
+    state.viewStage = "video";
+    showNotice(result.message || "已核对供应商状态。", ["failed", "rejected"].includes(result.reconciled));
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+    try {
+      state.project = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+      state.viewStage = "video";
+      renderProject();
+    } catch {
+      if (button) button.disabled = false;
+    }
+  }
+}
+
+async function uploadShotImage(input) {
+  if (!state.project || !input.files?.length) return;
+  const file = input.files[0];
+  if (file.size > 20 * 1024 * 1024) {
+    showNotice("单张关键帧不能超过 20 MiB。", true);
+    input.value = "";
+    return;
+  }
+  const projectId = state.project.id;
+  const shotId = input.dataset.shotImageUpload;
+  const formData = new FormData();
+  formData.append("file", file, file.name);
+  formData.append("expected_updated_at", state.project.updated_at);
+  input.disabled = true;
+  showNotice(`正在导入 ${shotId} 的本地关键帧…`, false);
+  try {
+    const response = await fetch(`/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/image/import`, {
+      method: "POST", body: formData, credentials: "same-origin",
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(typeof payload.detail === "string" ? payload.detail : `上传失败（${response.status}）`);
+    if (state.project?.id !== projectId) return;
+    state.project = payload;
+    state.viewStage = "video";
+    showNotice(`${shotId} 关键帧已导入为待确认版本；旧素材仍保留。`, false);
+    await refreshProjects();
+    renderProject();
+  } catch (error) {
+    showNotice(error.message, true);
+  } finally {
+    if (input.isConnected) {
+      input.disabled = false;
+      input.value = "";
+    }
+  }
+}
+
+async function approveShotImage(shotId) {
+  if (!state.project) return;
+  const projectId = state.project.id;
+  const shot = state.project.workflow?.video?.shots?.find((item) => item.shot_id === shotId);
+  if (!shot?.image?.asset_url) return;
+  const confirmed = await confirmInApp({
+    title: "确认此关键帧用于本机视频？",
+    message: `请先检查 ${shotId} 的预览图。确认后，此版本才可作为本机 LTX 图生视频输入；不会自动提交视频任务，旧版本仍会保留。`,
+    confirmLabel: "确认使用此图",
+    cancelLabel: "继续检查",
+  });
+  if (!confirmed) return;
+  const button = [...workspace.querySelectorAll('[data-shot-action="approve-image"]')].find((item) => item.dataset.shotId === shotId);
+  if (button) { button.disabled = true; button.textContent = "正在确认…"; }
+  try {
+    state.project = await api(`/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/image/approve`, {
+      method: "POST", body: JSON.stringify({ expected_updated_at: state.project.updated_at }),
+    });
+    state.viewStage = "video";
+    await refreshProjects();
+    renderProject();
+    showNotice(`${shotId} 当前关键帧已确认；视频生成仍需单独启动。`, false);
+  } catch (error) {
+    showNotice(error.message, true);
+    try {
+      state.project = await api(`/api/projects/${encodeURIComponent(projectId)}`);
+      state.viewStage = "video";
+      renderProject();
+    } catch {
+      if (button?.isConnected) button.disabled = false;
+    }
+  }
+}
+
 async function generateShotAsset(shotId, kind) {
   const projectId = state.project.id;
   const shot = state.project.workflow?.video?.shots?.find((item) => item.shot_id === shotId);
-  const confirmUncertain = kind === "video" && shot?.video?.status === "interrupted";
+  const currentAsset = kind === "image" ? shot?.image : shot?.video;
+  const confirmUncertain = kind === "image"
+    ? currentAsset?.status === "interrupted" && currentAsset?.error_category === "submission_uncertain"
+    : ["failed", "interrupted", "stalled", "timed_out"].includes(currentAsset?.status);
   if (confirmUncertain) {
     const confirmed = await confirmInApp({
       title: "供应商任务状态待核对",
-      message: "上次提交没有可靠的任务 ID，任务可能已被供应商受理。请先到供应商控制台核对；只有确认没有仍在处理的任务后，才继续重试，以免重复生成或计费。",
+      message: kind === "image"
+        ? "上次关键帧请求结果不确定，供应商可能已经受理或生成。请先核对供应商控制台或账单；只有确认仍需重试并接受潜在重复费用后，才会再次提交。"
+        : "上次视频任务已失败、中断、超时或暂停自动查询。本地状态未必能证明供应商已取消或未生成；请优先恢复查询或核对供应商状态，并在接受可能重复生成或计费后再重试。",
       confirmLabel: "我已核对，仍要重试",
       cancelLabel: "暂不重试",
     });
@@ -3029,12 +5540,19 @@ async function runStageQualityCheck() {
     if (!results) return;
     const findings = Array.isArray(report.findings) ? report.findings : [];
     const narrative = report.narrative_review;
+    const creativeReview = report.creative_review;
+    const creativeMarkup = creativeReview?.items?.length
+      ? `<section class="narrative-review"><strong>品牌视频人工验收清单</strong><p>${escapeHTML(creativeReview.note || "规则扫描不能替代人工判断。")}</p><ul>${creativeReview.items.map((item) => `<li><strong>${escapeHTML(item.label)}</strong>：${escapeHTML(item.instruction)}</li>`).join("")}</ul></section>`
+      : "";
     const narrativeMarkup = narrative?.dimensions?.length
       ? `<section class="narrative-review"><strong>叙事结构线索 · 启发式</strong><ul>${narrative.dimensions.map((item) => `<li class="narrative-${escapeHTML(item.status)}"><strong>${escapeHTML(item.label)}</strong>：${item.status === "signal_found" ? `检出信号${item.evidence ? `（${escapeHTML(item.evidence)}）` : ""}` : "未检出明显信号；请人工确认"}</li>`).join("")}</ul><p>${escapeHTML(narrative.note || "检出信号不代表叙事有效，未检出也不代表缺失。")}</p></section>`
       : "";
-    results.innerHTML = `<strong>${escapeHTML(report.grade)} · ${escapeHTML(report.score)}/100 · 仅供参考</strong>${findings.length
+    const summary = creativeReview
+      ? `${escapeHTML(report.grade)} · 规则扫描不代表创意通过`
+      : `${escapeHTML(report.grade)} · ${escapeHTML(report.score)}/100 · 仅供参考`;
+    results.innerHTML = `<strong>${summary}</strong>${findings.length
       ? `<ul>${findings.map((finding) => `<li class="is-${escapeHTML(finding.severity)}"><strong>${escapeHTML(finding.title)}</strong>：${escapeHTML(finding.message)}</li>`).join("")}</ul>`
-      : "<p>未发现明显的格式或占位问题，请继续人工审阅内容质量。</p>"}${narrativeMarkup}`;
+      : "<p>未发现明显的格式或占位问题，请继续人工审阅内容质量。</p>"}${narrativeMarkup}${creativeMarkup}`;
   } catch (error) {
     if (results) results.textContent = error.message;
   } finally {
@@ -3240,9 +5758,10 @@ function renderChatScreen({ preserveDraft = false } = {}) {
   viewToggle.textContent = "查看工作流";
   syncModelControl();
   const conversationLabel = isWorkflowProject ? "项目对话" : "普通对话";
+  const sandbox = state.config?.sandbox;
   workspace.innerHTML = `
     <section class="chat-screen" aria-label="${conversationLabel}">
-      ${project ? `<div class="chat-project-tools"><span>${conversationLabel} · 本地副本</span><a href="/api/projects/${encodeURIComponent(project.id)}/export">导出项目副本</a></div>` : ""}
+      ${project ? `<div class="chat-project-tools"><span>${conversationLabel} · 本地副本</span><span class="chat-project-actions">${isWorkflowProject ? `<button class="chat-tool-button" id="open-production-record" type="button">制作详情</button>` : ""}<a href="/api/projects/${encodeURIComponent(project.id)}/export">导出项目副本</a></span></div>` : ""}
       <div id="chat-messages" class="chat-messages" role="log" aria-label="对话记录" aria-live="polite" aria-relevant="additions text"></div>
       <div class="chat-composer-area">
         <p id="chat-status" class="chat-status" role="status" aria-live="polite"></p>
@@ -3254,7 +5773,8 @@ function renderChatScreen({ preserveDraft = false } = {}) {
             <div class="chat-composer-tools">
               <label class="chat-attach-button" for="chat-file-input" aria-label="添加图片、视频或文件">＋ 添加附件</label>
               <input id="chat-file-input" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/quicktime,video/webm,.m4v,.txt,.md,.csv,.json,.yaml,.yml,.xml,.html,.log,.pdf,.docx" hidden />
-              <span>每个附件≤20 MB、单条合计≤40 MB，最多 8 个。视频最多分析 6 帧、不含声音；媒体生成前先确认。</span>
+              <span>每个附件≤20 MB、单条合计≤40 MB，最多 8 个。视频最多分析 6 帧、不含声音；媒体生成与 Python 代码执行前先确认。</span>
+              ${sandbox ? `<small class="chat-sandbox-note">${escapeHTML(sandbox.label)} · ${sandbox.available ? "仅 Python、无网络、一次性工作区" : "当前不会执行代码"}</small>` : ""}
             </div>
             <button class="button button-primary" id="send-chat" type="submit" aria-label="发送消息">发送 <span aria-hidden="true">↗</span></button>
           </div>
@@ -3264,6 +5784,9 @@ function renderChatScreen({ preserveDraft = false } = {}) {
     </section>`;
   renderChat();
   renderPendingAttachments();
+  document.querySelector("#open-production-record")?.addEventListener("click", () => {
+    if (project) openProductionRecord(project.id);
+  });
   document.querySelector("#chat-messages").addEventListener("click", (event) => {
     if (event.target.closest("#load-older-chat")) loadOlderChatMessages();
   });
@@ -3315,10 +5838,7 @@ async function openChat() {
 async function toggleProjectView() {
   if (!state.project) return;
   if (state.viewMode === "canvas") {
-    const saved = await saveStoryboardCanvas();
-    if (!saved && canvasIsDirty()) return;
-    state.viewStage = state.viewStage || state.project.active_stage;
-    renderProject();
+    await returnFromStoryboardCanvas();
     return;
   }
   if (state.viewMode === "production-canvas") {
@@ -3528,7 +6048,11 @@ const MODEL_GROUPS = [
 const MODEL_ADAPTERS = {
   text: [["openai_compatible", "OpenAI-compatible"], ["anthropic", "Anthropic"]],
   image: [["agnes_image", "Agnes Images"], ["openai_images", "OpenAI Images"]],
-  video: [["agnes_video", "Agnes Video"]],
+  video: [
+    ["agnes_video", "Agnes Video"],
+    ["dashscope_async_video", "DashScope 异步视频（阿里云 MaaS）"],
+    ["aixinghuo_grok_video", "Grok 视频（AI星火中转）"],
+  ],
   audio: [["openai_audio", "OpenAI Audio"]],
 };
 
@@ -3550,6 +6074,266 @@ function setModelConfigStatus(message, isError = false) {
   status.classList.toggle("is-error", isError);
 }
 
+const TASK_ACTIVE_STATUSES = ["queued", "submitting", "polling"];
+const TASK_STATUS_LABELS = {
+  queued: "排队中", submitting: "提交中", polling: "生成中",
+  completed: "已完成", succeeded: "已完成", timed_out: "已超时",
+  stalled: "疑似停滞", interrupted: "已中断", failed: "失败", cancelled: "已取消",
+};
+const TASK_STATE_TONE = {
+  queued: "is-active", submitting: "is-active", polling: "is-active",
+  completed: "is-done", succeeded: "is-done",
+  failed: "is-failed", timed_out: "is-warn", stalled: "is-warn", interrupted: "is-warn",
+  cancelled: "is-muted",
+};
+const TASK_FILTERS = [
+  ["all", "全部状态"],
+  ["active", "进行中"],
+  ["failed", "失败"],
+  ["timed_out", "已超时"],
+  ["completed", "已完成"],
+];
+
+function taskFilterLabel(value) {
+  const found = TASK_FILTERS.find(([key]) => key === value);
+  return found ? found[1] : value;
+}
+
+function taskMatchesFilter(job, filter) {
+  if (!filter || filter === "all") return true;
+  if (filter === "active") return TASK_ACTIVE_STATUSES.includes(job.status);
+  if (filter === "completed") return job.status === "completed" || job.status === "succeeded";
+  return job.status === filter;
+}
+
+function taskRowHTML(job) {
+  const active = TASK_ACTIVE_STATUSES.includes(job.status);
+  const cancellable = job.cancelable === true;
+  const tone = TASK_STATE_TONE[job.status] || "is-muted";
+  const elapsed = Number.isFinite(job.elapsed_seconds) ? `${job.elapsed_seconds} 秒` : "耗时未知";
+  const label = job.status_label || job.status || "未知";
+  const error = job.error ? String(job.error) : "";
+  return `<article class="task-row ${tone}">
+    <div class="task-row-main">
+      <div class="task-row-head">
+        <span class="task-state ${tone}">${escapeHTML(label)}</span>
+        <strong>${escapeHTML(job.project_title || "未知项目")}</strong>
+        <span class="task-shot">${escapeHTML(job.shot_id || "")}</span>
+        <span class="task-row-when">更新于 ${escapeHTML(relativeTime(job.updated_at))}</span>
+      </div>
+      <p class="task-row-meta">${escapeHTML(elapsed)} · 任务 ${escapeHTML(String(job.id || "").slice(0, 8))}${job.poll_count ? ` · 已查询 ${job.poll_count} 次${job.last_polled_at ? `（上次 ${escapeHTML(new Date(job.last_polled_at).toLocaleTimeString())}）` : ""}` : ""}</p>
+      ${error ? `<p class="task-row-error" title="${escapeHTML(error)}">${escapeHTML(error)}</p>` : ""}
+    </div>
+    <div class="task-row-actions">
+      <button class="button button-subtle" type="button" data-task-open="${escapeHTML(job.project_id || "")}" data-task-mode="${escapeHTML(job.project_mode || "workflow")}">${job.project_mode === "chat" ? "打开对话" : "打开制作详情"}</button>
+      ${cancellable
+        ? `<button class="button button-subtle task-cancel" type="button" data-task-cancel="${escapeHTML(job.project_id || "")}|${escapeHTML(job.shot_id || "")}">取消</button>`
+        : active
+          ? '<span class="task-note" title="只有还没提交给供应商的本地排队任务可以取消">已提交，不可取消</span>'
+          : ""}
+    </div>
+  </article>`;
+}
+
+function updateTasksBadge(count) {
+  const badge = document.querySelector("#tasks-badge");
+  if (!badge) return;
+  const value = Number(count) || 0;
+  badge.hidden = value === 0;
+  badge.textContent = value === 0 ? "" : value > 99 ? "99+" : String(value);
+}
+
+async function refreshTasksBadge() {
+  try {
+    const payload = await api("/api/video-jobs?scope=active");
+    updateTasksBadge(Number(payload.active_count || 0));
+  } catch (error) {
+    // 侧栏徽标属于辅助信息，失败时静默，不打断主流程
+  }
+}
+
+function syncTaskScopeButtons() {
+  const current = state.taskScope || "active";
+  for (const scope of ["active", "all"]) {
+    const button = workspace.querySelector(`[data-task-scope="${scope}"]`);
+    if (!button) continue;
+    button.setAttribute("aria-pressed", String(current === scope));
+  }
+}
+
+function renderTaskCenter() {
+  state.viewMode = "task-center";
+  workspace.classList.remove("chat-workspace");
+  document.querySelector("#top-title").textContent = "任务中心";
+  const viewToggle = document.querySelector("#view-toggle");
+  viewToggle.hidden = true;
+  viewToggle.disabled = true;
+  syncModelControl();
+
+  workspace.innerHTML = `<section class="records-screen task-center-screen" aria-labelledby="task-center-title">
+    <header class="records-heading"><div><p class="section-kicker">跨项目</p><h1 id="task-center-title">任务中心</h1>
+      <p>本机所有项目的视频生成任务，列表每 5 秒自动刷新；取消只停止本机排队与轮询。</p></div></header>
+    <div class="record-toolbar">
+      <label class="record-search" for="task-center-search"><span class="sr-only">搜索任务</span><span aria-hidden="true">⌕</span>
+        <input id="task-center-search" type="search" placeholder="搜索项目、镜头号或任务号" value="${escapeHTML(state.taskSearch || "")}" /></label>
+      <div class="record-toolbar-meta">
+        <button class="record-refresh" id="task-center-refresh" type="button" title="刷新列表"><span aria-hidden="true">↻</span> 刷新</button>
+        <span class="record-divider" aria-hidden="true"></span>
+        <div class="record-filters" role="group" aria-label="按范围筛选">
+          <button type="button" data-task-scope="active" aria-pressed="${(state.taskScope || "active") === "active"}">需关注</button>
+          <button type="button" data-task-scope="all" aria-pressed="${(state.taskScope || "active") === "all"}">全部</button>
+        </div>
+        <span class="record-divider" aria-hidden="true"></span>
+        <label class="record-select">状态
+          <select id="task-center-status">${TASK_FILTERS.map(([value, label]) => `<option value="${value}" ${(state.taskFilter || "all") === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+      </div>
+    </div>
+    <p class="task-center-summary" id="task-center-summary" role="status">正在读取任务…</p>
+    <div class="task-center-list" id="task-center-list" aria-live="polite"></div>
+  </section>`;
+
+  workspace.querySelector("#task-center-refresh")?.addEventListener("click", () => refreshTaskCenter());
+  workspace.querySelector("#task-center-search")?.addEventListener("input", (event) => {
+    state.taskSearch = event.currentTarget.value;
+    renderTaskCenterRows();
+  });
+  workspace.querySelector("#task-center-status")?.addEventListener("change", (event) => {
+    state.taskFilter = event.currentTarget.value;
+    renderTaskCenterRows();
+  });
+  for (const scope of ["active", "all"]) {
+    workspace.querySelector(`[data-task-scope="${scope}"]`)?.addEventListener("click", () => {
+      state.taskScope = scope;
+      syncTaskScopeButtons();
+      refreshTaskCenter();
+    });
+  }
+  workspace.querySelector("#task-center-list")?.addEventListener("click", (event) => {
+    const open = event.target.closest("[data-task-open]");
+    const cancel = event.target.closest("[data-task-cancel]");
+    if (open) {
+      const target = open.dataset.taskOpen;
+      if (target) {
+        // 视频任务属于制作流程，直接进制作详情才看得到镜头与装配；普通对话项目仍回对话页
+        if (open.dataset.taskMode === "chat") openProject(target);
+        else openProductionRecord(target);
+      }
+    } else if (cancel) {
+      const [projectId, shotId] = String(cancel.dataset.taskCancel || "").split("|");
+      cancelTaskFromCenter(projectId, shotId);
+    }
+  });
+  syncTaskScopeButtons();
+}
+
+async function showTaskCenter() {
+  renderTaskCenter();
+  await refreshTaskCenter();
+  clearInterval(state.taskCenterTimer);
+  state.taskCenterTimer = setInterval(() => {
+    if (state.viewMode !== "task-center") {
+      clearInterval(state.taskCenterTimer);
+      state.taskCenterTimer = null;
+      return;
+    }
+    if (document.visibilityState === "visible") refreshTaskCenter();
+  }, 5000);
+}
+
+function taskMatchesSearch(job, keyword) {
+  const needle = String(keyword || "").trim().toLowerCase();
+  if (!needle) return true;
+  return [job.project_title, job.shot_id, job.id]
+    .some((value) => String(value || "").toLowerCase().includes(needle));
+}
+
+function renderTaskCenterRows() {
+  const list = document.querySelector("#task-center-list");
+  const summary = document.querySelector("#task-center-summary");
+  if (!list || !summary) return;
+  const scope = state.taskScope || "active";
+  const filter = state.taskFilter || "all";
+  const keyword = (state.taskSearch || "").trim();
+  const all = Array.isArray(state.taskJobs) ? state.taskJobs : [];
+  const jobs = all.filter((job) => taskMatchesFilter(job, filter) && taskMatchesSearch(job, keyword));
+  const scopeLabel = scope === "all" ? "全部任务" : "需关注任务";
+  const worker = state.taskWorkerRunning === false ? "未运行" : "运行中";
+  const chips = [
+    `<span class="task-chip is-plain">${scopeLabel} ${all.length}</span>`,
+    filter === "all" ? "" : `<span class="task-chip is-plain">只看「${taskFilterLabel(filter)}」</span>`,
+    keyword ? `<span class="task-chip is-plain">搜索「${escapeHTML(keyword)}」</span>` : "",
+    `<span class="task-chip ${Number(state.taskActiveCount || 0) ? "is-active" : "is-plain"}">进行中 ${Number(state.taskActiveCount || 0)}</span>`,
+    `<span class="task-chip ${state.taskWorkerRunning === false ? "is-warn" : "is-ok"}">执行器${worker}</span>`,
+    ...Object.entries(state.taskCounts || {})
+      .filter(([, count]) => Number(count) > 0)
+      .sort((a, b) => Number(b[1]) - Number(a[1]))
+      .map(([status, count]) => `<span class="task-chip ${TASK_STATE_TONE[status] || ""}">${TASK_STATUS_LABELS[status] || status} ${count}</span>`),
+  ].filter(Boolean).join("");
+  summary.innerHTML = all.length
+    ? chips
+    : `<span class="task-chip is-plain">没有${scopeLabel}</span><span class="task-chip ${state.taskWorkerRunning === false ? "is-warn" : "is-ok"}">执行器${worker}</span>`;
+  list.innerHTML = jobs.length
+    ? jobs.map(taskRowHTML).join("")
+    : `<p class="record-empty">${keyword
+        ? `没有匹配「${escapeHTML(keyword)}」的任务。`
+        : filter !== "all"
+          ? `没有「${taskFilterLabel(filter)}」状态的任务。`
+          : scope === "all"
+            ? "这个项目库里还没有任何视频任务。"
+            : "没有需要关注的视频任务——没有排队、提交中或失败的任务。"}</p>`;
+}
+
+async function refreshTaskCenter() {
+  const list = document.querySelector("#task-center-list");
+  const summary = document.querySelector("#task-center-summary");
+  if (!list || !summary) return;
+  try {
+    const scope = state.taskScope || "active";
+    const payload = await api(`/api/video-jobs?scope=${encodeURIComponent(scope)}`);
+    state.taskJobs = Array.isArray(payload.jobs) ? payload.jobs.slice().reverse() : [];
+    state.taskCounts = payload.counts || {};
+    state.taskActiveCount = Number(payload.active_count || 0);
+    state.taskWorkerRunning = payload.worker_running !== false;
+    updateTasksBadge(state.taskActiveCount);
+    renderTaskCenterRows();
+  } catch (error) {
+    summary.textContent = `读取任务失败：${error.message}`;
+  }
+}
+
+async function cancelTaskFromCenter(projectId, shotId) {
+  if (!projectId || !shotId) return;
+  try {
+    await api(`/api/projects/${encodeURIComponent(projectId)}/shots/${encodeURIComponent(shotId)}/video/cancel`, { method: "POST" });
+    showNotice(`已取消 ${shotId} 的生成任务。`);
+    await refreshTaskCenter();
+    refreshTasksBadge();
+  } catch (error) {
+    showNotice(error.message, true);
+  }
+}
+
+function modelProbeStatusHTML(profileId) {
+  const report = (state.modelProbe || {})[profileId];
+  if (!report || report.pending) return "";
+  const ok = report.ok === true;
+  const latency = Number.isFinite(report.latency_ms) ? ` · ${report.latency_ms} ms` : "";
+  return `<p class="model-probe-status ${ok ? "is-ok" : "is-fail"}" role="status">${ok ? "✓" : "✗"} ${escapeHTML(report.message || "")}${latency} · 未生成内容、零费用</p>`;
+}
+
+async function testModelConnection(profileId) {
+  state.modelProbe = state.modelProbe || {};
+  state.modelProbe[profileId] = { pending: true };
+  renderModelSettings();
+  try {
+    const report = await api(`/api/config/models/${encodeURIComponent(profileId)}/test`, { method: "POST" });
+    state.modelProbe[profileId] = report;
+  } catch (error) {
+    state.modelProbe[profileId] = { ok: false, message: error.message };
+  }
+  renderModelSettings();
+}
+
 function renderModelSettings() {
   const host = document.querySelector("#model-profiles");
   host.innerHTML = MODEL_GROUPS.map(([modality, label]) => {
@@ -3558,6 +6342,7 @@ function renderModelSettings() {
     return `<section class="model-group"><h3>${label}</h3>${profiles.length ? profiles.map((profile) => {
       const isDefault = defaultId === profile.id;
       const confirmingDelete = state.modelDeletePending === profile.id;
+      const probe = (state.modelProbe || {})[profile.id];
       const onlyTextModel = modality === "text" && profiles.length === 1;
       return `<article class="model-row ${isDefault ? "is-default" : ""}">
         <div class="model-row-main">
@@ -3572,14 +6357,21 @@ function renderModelSettings() {
           ${confirmingDelete
             ? `<span class="model-delete-prompt">确定删除？</span><button class="model-action is-danger" type="button" data-model-delete-confirm="${escapeHTML(profile.id)}">确认删除</button><button class="model-action" type="button" data-model-delete-cancel>取消</button>`
             : `<button class="model-action is-danger" type="button" data-model-delete="${escapeHTML(profile.id)}" ${onlyTextModel ? 'disabled title="至少保留一个文本模型"' : ""}>删除</button>`}
+          <button class="model-action" type="button" data-model-test="${escapeHTML(profile.id)}" ${probe?.pending ? "disabled" : ""}>${probe?.pending ? "测试中…" : "测试连接"}</button>
         </div>
+        ${modelProbeStatusHTML(profile.id)}
       </article>`;
     }).join("") : '<p class="model-empty">尚未配置此类模型</p>'}</section>`;
   }).join("");
 }
 
 function renderAdapterOptions(select, modality, selected) {
-  select.innerHTML = (MODEL_ADAPTERS[modality] || []).map(([value, label]) =>
+  const options = [...(MODEL_ADAPTERS[modality] || [])];
+  if (selected && !options.some(([value]) => value === selected)) {
+    // 后端新增适配器前端还没登记时，保留原值，避免保存时被静默改成别的适配器
+    options.push([selected, `${selected}（后端支持）`]);
+  }
+  select.innerHTML = options.map(([value, label]) =>
     `<option value="${escapeHTML(value)}" ${value === selected ? "selected" : ""}>${escapeHTML(label)}</option>`).join("");
 }
 
@@ -3742,11 +6534,24 @@ async function deleteModel(id) {
   }
 }
 
+function rememberDialogTrigger(dialog) {
+  dialog.focusReturn = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+}
+
+function restoreDialogFocus(dialog) {
+  const target = dialog.focusReturn;
+  dialog.focusReturn = null;
+  if (target instanceof HTMLElement && target.isConnected) target.focus();
+}
+
 function showModelSettings() {
   state.modelDeletePending = null;
   setModelConfigStatus("");
   renderModelSettings();
-  if (!modelsDialog.open) modelsDialog.showModal();
+  if (!modelsDialog.open) {
+    rememberDialogTrigger(modelsDialog);
+    modelsDialog.showModal();
+  }
   document.querySelector("#add-model").focus();
 }
 
@@ -3767,6 +6572,10 @@ function renderUsageSummary(summary) {
     ? "不设每日上限"
     : `今日剩余 ${summary.media_calls_remaining_today} 次`;
   const rows = summary.totals || [];
+  const failures = (summary.events || []).filter((event) =>
+    ["failed", "timed_out", "stalled", "interrupted", "uncertain"].includes(event.status)
+    && (event.error_detail || event.error_category || event.provider_status_code || event.provider_request_id)
+  ).slice(0, 10);
   host.innerHTML = `
     <div class="usage-metrics">
       <div><span>今日媒体调用</span><strong>${escapeHTML(limit)}</strong><small>${escapeHTML(remaining)}</small></div>
@@ -3775,9 +6584,14 @@ function renderUsageSummary(summary) {
     ${rows.length ? `<div class="usage-table">${rows.map((row) => `
       <article class="usage-row">
         <div><strong>${escapeHTML(row.operation)}</strong><small>${escapeHTML(row.modality)} · ${escapeHTML(row.model_id)}</small></div>
-        <div><strong>${escapeHTML(row.calls)} 次</strong><small>成功 ${escapeHTML(row.succeeded)} · 失败 ${escapeHTML(row.failed)}</small></div>
+        <div><strong>${escapeHTML(row.calls)} 次</strong><small>成功 ${escapeHTML(row.succeeded)} · 失败 ${escapeHTML(row.failed)} · 不确定 ${escapeHTML(row.uncertain || 0)}</small></div>
         <div><strong>${escapeHTML(row.input_tokens + row.output_tokens)} tokens</strong><small>已知费用 ${escapeHTML(Number(row.known_cost || 0).toFixed(4))}（${escapeHTML(row.cost_events)} 条供应商金额）</small></div>
       </article>`).join("")}</div>` : '<p class="usage-empty">尚无调用记录。</p>'}
+    ${failures.length ? `<details class="usage-error-details"><summary>最近 ${failures.length} 条失败/状态不确定诊断（已脱敏）</summary><ol>${failures.map((event) => `<li>
+      <strong>${escapeHTML(event.operation)} · ${escapeHTML(event.model_id || "未知模型")}</strong>
+      <small>${escapeHTML(recordDate(event.created_at))} · ${escapeHTML(event.error_category || event.status)}${event.provider_status_code ? ` · HTTP ${escapeHTML(event.provider_status_code)}` : ""}${event.provider_request_id ? ` · 请求 ID ${escapeHTML(event.provider_request_id)}` : ""}</small>
+      ${event.error_detail ? `<p>${escapeHTML(event.error_detail)}</p>` : ""}
+    </li>`).join("")}</ol></details>` : ""}
   `;
 }
 
@@ -3894,9 +6708,178 @@ async function confirmStorageCleanup() {
   }
 }
 
+function healthRow(label, status, detail) {
+  const tone = status === "failed" ? " is-failed" : status === "warning" ? " is-warn" : "";
+  return `<div class="health-row${tone}"><strong>${label}</strong><span>${escapeHTML(detail)}</span></div>`;
+}
+
+function renderSystemHealth(snapshot) {
+  const host = document.querySelector("#system-health-summary");
+  if (!host) return;
+  const checks = snapshot.checks || {};
+  const database = checks.database || {};
+  const storage = checks.storage || {};
+  const ffmpeg = checks.ffmpeg || {};
+  const speech = checks.speech || {};
+  const worker = checks.video_worker || {};
+  const backup = checks.backup || {};
+  const queue = worker.queue || {};
+  const labels = { ok: "运行正常", degraded: "有提醒", failed: "需要处理" };
+  const formatMoment = (value) => (value ? new Date(value).toLocaleString() : "尚未运行");
+  const rows = [
+    healthRow("数据库", database.status, database.ok
+      ? `schema v${database.schema_version} · 完整性通过 · ${formatStorageBytes(database.size_bytes || 0)}`
+      : (database.detail || "检查失败")),
+    healthRow("本地存储", storage.status, storage.exists
+      ? `剩余 ${storage.free_gb ?? "?"} GB / ${storage.total_gb ?? "?"} GB（${storage.free_ratio == null ? "未知" : `${Math.round(Number(storage.free_ratio) * 100)}%`}） · 媒体 ${formatStorageBytes(storage.media_bytes || 0)} · 备份 ${formatStorageBytes(storage.backup_bytes || 0)}（${storage.backup_count || 0} 份） · 可回收 ${storage.orphan_count || 0} 个（${formatStorageBytes(storage.orphan_bytes || 0)}）`
+      : (storage.detail || "媒体目录不可用")),
+    healthRow("视频合成", ffmpeg.status, ffmpeg.available
+      ? `${ffmpeg.libass ? "含 libass 字幕" : "缺少 libass（跳过烧录）"} · ${ffmpeg.version || "版本未知"}`
+      : "未找到 ffmpeg"),
+    healthRow("旁白语音", speech.status, speech.available
+      ? `${speech.chinese_voices || 0} 个中文音色`
+      : (speech.detail || "未找到 say")),
+    healthRow("后台任务", worker.status, worker.running
+      ? `循环 ${worker.cycles || 0} 次 · 队列 ${queue.queued || 0} / 提交中 ${queue.submitting || 0} / 轮询 ${queue.polling || 0}`
+      : (worker.detail || "任务线程未运行")),
+    healthRow("定时备份", backup.status, backup.enabled
+      ? `每 ${backup.interval_hours}h · 保留 ${backup.retention} 份 · 上次 ${formatMoment(backup.last_run_at)}`
+      : "未启用（BACKUP_INTERVAL_HOURS=0）"),
+  ];
+  host.innerHTML = `<div class="health-head"><span class="health-badge is-${escapeHTML(snapshot.status)}">${escapeHTML(labels[snapshot.status] || snapshot.status)}</span><span>自检时间 ${escapeHTML(formatMoment(snapshot.checked_at))}</span></div>${rows.join("")}`;
+}
+
+async function refreshSystemHealth(force = false) {
+  const host = document.querySelector("#system-health-summary");
+  const button = document.querySelector("#refresh-system-health");
+  if (button) button.disabled = true;
+  if (host && force) host.textContent = "正在自检…";
+  try {
+    renderSystemHealth(await api(`/api/system/diagnostics${force ? "?force=true" : ""}`));
+  } catch (error) {
+    if (host) host.textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+function renderBackupSchedule(status) {
+  const host = document.querySelector("#backup-schedule-summary");
+  if (!host) return;
+  if (!status.enabled) {
+    host.textContent = "定时备份未启用（BACKUP_INTERVAL_HOURS=0）；仍可手动生成一次。";
+    return;
+  }
+  const last = status.last_backup
+    ? `${status.last_backup.name}（${formatStorageBytes(status.last_backup.bytes)}）`
+    : "尚未生成";
+  const next = status.next_run_at ? new Date(status.next_run_at).toLocaleString() : "待定";
+  host.textContent = `每 ${status.interval_hours} 小时自动备份，保留 ${status.retention} 份；当前 ${status.backup_count} 份（${formatStorageBytes(status.total_bytes)}）。上次：${last}；下次：${next}。`;
+}
+
+async function refreshBackupStatus() {
+  const host = document.querySelector("#backup-schedule-summary");
+  try {
+    renderBackupSchedule(await api("/api/backup/status"));
+  } catch (error) {
+    if (host) host.textContent = error.message;
+  }
+}
+
+async function runBackupNow() {
+  const button = document.querySelector("#run-backup-now");
+  const status = document.querySelector("#backup-export-status");
+  const confirmed = await confirmInApp({
+    title: "立即生成一份完整备份？",
+    message: "将把当前数据库和本地媒体打包到备份目录，并按保留策略清理旧备份。媒体较多时可能需要几十秒。",
+    confirmLabel: "开始备份",
+    cancelLabel: "取消",
+  });
+  if (!confirmed) return;
+  if (button) button.disabled = true;
+  if (status) status.textContent = "正在生成备份…";
+  try {
+    const result = await api("/api/backup/run", { method: "POST" });
+    if (status) status.textContent = `已生成 ${result.backup.name}（${formatStorageBytes(result.backup.bytes)}），清理 ${result.pruned.length} 份旧备份。`;
+    await Promise.all([refreshBackupStatus(), refreshSystemHealth(true)]);
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function latestBackupName() {
+  const status = await api("/api/backup/status");
+  const name = status.last_backup && status.last_backup.name;
+  if (!name) throw new Error("还没有定时备份；先生成一份，再检查或恢复。");
+  return name;
+}
+
+async function inspectLatestBackup() {
+  const button = document.querySelector("#inspect-backup");
+  const status = document.querySelector("#backup-export-status");
+  if (button) button.disabled = true;
+  if (status) status.textContent = "正在校验备份完整性…";
+  try {
+    const name = await latestBackupName();
+    const result = await api(`/api/backup/inspect?name=${encodeURIComponent(name)}`);
+    if (status) {
+      status.textContent = `校验通过：${result.name} · ${result.file_count} 个文件 · ${formatStorageBytes(result.size_bytes)} · 创建于 ${new Date(result.created_at).toLocaleString()}。`;
+    }
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
+async function restoreLatestBackup() {
+  const button = document.querySelector("#restore-backup");
+  const status = document.querySelector("#backup-export-status");
+  let name;
+  try {
+    name = await latestBackupName();
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    return;
+  }
+  const confirmed = await confirmInApp({
+    title: "把最近的备份恢复到一个新目录？",
+    message: `将从 ${name} 解出一份完整副本（数据库 + 媒体），放到单独的恢复目录；正在运行的数据库与媒体目录不会被覆盖。`,
+    confirmLabel: "开始恢复",
+    cancelLabel: "取消",
+  });
+  if (!confirmed) return;
+  if (button) button.disabled = true;
+  if (status) status.textContent = "正在校验并恢复到新目录…";
+  try {
+    const result = await api("/api/backup/restore", {
+      method: "POST",
+      body: JSON.stringify({ name, confirm: name }),
+    });
+    if (status) {
+      status.textContent = `已恢复到 ${result.target}（${result.file_count} 个文件）。${result.note}`;
+    }
+  } catch (error) {
+    if (status) status.textContent = error.message;
+  } finally {
+    if (button) button.disabled = false;
+  }
+}
+
 async function showUsageSettings() {
-  if (!usageDialog.open) usageDialog.showModal();
-  await Promise.all([refreshUsageSummary(), refreshVideoJobsSummary(), previewStorageCleanup()]);
+  if (!usageDialog.open) {
+    rememberDialogTrigger(usageDialog);
+    usageDialog.showModal();
+  }
+  await Promise.all([
+    refreshUsageSummary(),
+    refreshVideoJobsSummary(),
+    previewStorageCleanup(),
+    refreshSystemHealth(),
+    refreshBackupStatus(),
+  ]);
 }
 
 function announceBackupExport() {
@@ -3907,8 +6890,8 @@ function announceBackupExport() {
 async function initialize() {
   try {
     let compatibility;
-    [state.config, state.projects, state.skills, state.series, state.novels, compatibility] = await Promise.all([
-      api("/api/config"), api("/api/projects"), api("/api/skills"), api("/api/series"), api("/api/novels"),
+    [state.config, state.projects, state.skills, state.series, state.brandKits, state.novels, compatibility] = await Promise.all([
+      api("/api/config"), api("/api/projects?view=summary"), api("/api/skills"), api("/api/series"), api("/api/brand-kits"), api("/api/novels"),
       api("/api/system/status").catch(() => null),
     ]);
     showCompatibilityStatus(compatibility);
@@ -3925,18 +6908,43 @@ async function initialize() {
     modelSelect.addEventListener("change", updateModel);
     document.querySelector("#view-toggle").addEventListener("click", toggleProjectView);
     document.querySelector("#open-models").addEventListener("click", showModelSettings);
+    document.querySelector("#open-tasks")?.addEventListener("click", showTaskCenter);
+    refreshTasksBadge();
+    setInterval(() => {
+      if (document.visibilityState === "visible") refreshTasksBadge();
+    }, 30000);
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") refreshTasksBadge();
+    });
     document.querySelector("#open-usage").addEventListener("click", showUsageSettings);
+    document.querySelector("#notice-close")?.addEventListener("click", hideNotice);
+    projectFilterInput?.addEventListener("input", () => {
+      state.projectFilter = projectFilterInput.value || "";
+      renderProjects();
+    });
+    projectFilterInput?.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      projectFilterInput.value = "";
+      state.projectFilter = "";
+      renderProjects();
+    });
     document.querySelector("#export-backup").addEventListener("click", announceBackupExport);
     document.querySelector("#preview-storage-cleanup").addEventListener("click", previewStorageCleanup);
     document.querySelector("#confirm-storage-cleanup").addEventListener("click", confirmStorageCleanup);
     document.querySelector("#storage-cleanup-list").addEventListener("change", updateCleanupButton);
     document.querySelector("#refresh-video-jobs").addEventListener("click", refreshVideoJobsSummary);
+    document.querySelector("#refresh-system-health").addEventListener("click", () => refreshSystemHealth(true));
+    document.querySelector("#run-backup-now").addEventListener("click", runBackupNow);
+    document.querySelector("#inspect-backup").addEventListener("click", inspectLatestBackup);
+    document.querySelector("#restore-backup").addEventListener("click", restoreLatestBackup);
     document.querySelector("#add-model").addEventListener("click", () => openModelEditor());
     document.querySelector("#model-profiles").addEventListener("click", (event) => {
       const edit = event.target.closest("[data-model-edit]");
       const setDefault = event.target.closest("[data-model-default]");
       const requestDelete = event.target.closest("[data-model-delete]");
       const confirmDelete = event.target.closest("[data-model-delete-confirm]");
+      const testConnection = event.target.closest("[data-model-test]");
       if (edit) {
         const profile = state.config.model_profiles.find((item) => item.id === edit.dataset.modelEdit);
         if (profile) openModelEditor(profile);
@@ -3953,14 +6961,21 @@ async function initialize() {
       } else if (event.target.closest("[data-model-delete-cancel]")) {
         state.modelDeletePending = null;
         renderModelSettings();
+      } else if (testConnection) {
+        testModelConnection(testConnection.dataset.modelTest);
       }
     });
     document.querySelector("#close-models").addEventListener("click", () => modelsDialog.close());
     document.querySelector("#close-usage").addEventListener("click", () => usageDialog.close());
+    modelsDialog.addEventListener("close", () => restoreDialogFocus(modelsDialog));
+    usageDialog.addEventListener("close", () => restoreDialogFocus(usageDialog));
     document.querySelector("#rename-form").addEventListener("submit", saveProjectTitle);
     document.querySelector("#rename-cancel").addEventListener("click", () => renameDialog.close());
+    bindImageStudioEvents();
+    document.querySelector("#open-image-studio")?.addEventListener("click", showImageStudio);
     document.querySelector("#open-records")?.addEventListener("click", showProductionRecords);
     document.querySelector("#open-series")?.addEventListener("click", showSeriesLibrary);
+    document.querySelector("#open-brand-kits")?.addEventListener("click", showBrandKitLibrary);
     document.querySelector("#open-novels")?.addEventListener("click", showNovelLibrary);
     document.querySelector("#new-project").addEventListener("click", async () => {
       if (!(await ensureCanvasSavedBeforeNavigation())) return;

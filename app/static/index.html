@@ -6,9 +6,10 @@
     <meta name="theme-color" content="#f5f8f7" />
     <meta name="description" content="通过对话生成并逐步确认脚本、图片、视频和音频内容。" />
     <title>片场 · AI 内容创作台</title>
-    <meta name="client-bundle-version" content="31" />
-    <link rel="stylesheet" href="/static/style.css?v=29" />
-    <script src="/static/app.js?v=32" defer></script>
+    <meta name="client-bundle-version" content="68" />
+    <link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%2032%2032%27%3E%3Crect%20width%3D%2732%27%20height%3D%2732%27%20rx%3D%277%27%20fill%3D%27%2312a993%27%2F%3E%3Crect%20x%3D%277%27%20y%3D%278%27%20width%3D%274%27%20height%3D%2716%27%20rx%3D%272%27%20fill%3D%27%23f5f8f7%27%2F%3E%3Crect%20x%3D%2714%27%20y%3D%2711%27%20width%3D%274%27%20height%3D%2710%27%20rx%3D%272%27%20fill%3D%27%23f5f8f7%27%2F%3E%3Crect%20x%3D%2721%27%20y%3D%2714%27%20width%3D%274%27%20height%3D%274%27%20rx%3D%272%27%20fill%3D%27%23f5f8f7%27%2F%3E%3C%2Fsvg%3E" />
+    <link rel="stylesheet" href="/static/style.css?v=69" />
+    <script src="/static/app.js?v=77" defer></script>
   </head>
   <body>
     <div class="app-shell">
@@ -20,12 +21,18 @@
         <div class="sidebar-actions" role="group" aria-label="开始创作">
           <button class="sidebar-action new-project" id="new-project" type="button"><span aria-hidden="true">＋</span> 新对话</button>
           <button class="sidebar-action new-workflow" id="new-workflow" type="button"><span aria-hidden="true">▧</span> 创作流程</button>
+          <button class="sidebar-action studio-action" id="open-image-studio" type="button"><span aria-hidden="true">◈</span> 图片创作</button>
           <button class="sidebar-action records-action" id="open-records" type="button"><span aria-hidden="true">▤</span> 制作记录</button>
+          <button class="sidebar-action tasks-action" id="open-tasks" type="button"><span aria-hidden="true">◔</span> 任务中心<span class="tasks-badge" id="tasks-badge" hidden></span></button>
           <button class="sidebar-action series-action" id="open-series" type="button"><span aria-hidden="true">⌘</span> 剧集资产</button>
+          <button class="sidebar-action brand-kit-action" id="open-brand-kits" type="button"><span aria-hidden="true">◇</span> 品牌资料</button>
           <button class="sidebar-action" id="open-novels" type="button"><span aria-hidden="true">▤</span> 长篇作品</button>
           <button class="sidebar-action" id="open-usage" type="button"><span aria-hidden="true">◷</span> 用量与存储</button>
         </div>
         <div class="side-heading">最近对话</div>
+        <div class="side-filter" id="side-filter" hidden>
+          <input id="project-filter" type="search" placeholder="筛选对话…" aria-label="筛选最近对话" autocomplete="off" />
+        </div>
         <nav id="project-list" class="project-list" aria-label="最近对话"></nav>
         <div class="sidebar-bottom">
           <span class="connection-dot" aria-hidden="true"></span>
@@ -50,7 +57,10 @@
           </div>
         </header>
         <div id="compatibility-status" class="compatibility-banner" role="status" aria-live="polite" hidden></div>
-        <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
+        <div id="notice" class="notice" role="status" aria-live="polite" hidden>
+          <span id="notice-text" class="notice-text"></span>
+          <button class="notice-close" id="notice-close" type="button" aria-label="关闭提示">×</button>
+        </div>
         <section id="workspace" class="workspace" aria-live="polite"></section>
       </main>
     </div>
@@ -86,10 +96,23 @@
           <div class="storage-cleanup-heading"><h3 id="video-jobs-title">视频任务</h3><button class="button button-subtle" id="refresh-video-jobs" type="button">刷新任务</button></div>
           <div id="video-jobs-summary" class="video-jobs-summary" aria-live="polite">正在读取本地任务…</div>
         </section>
+        <section class="usage-section" aria-labelledby="system-health-title">
+          <div class="storage-cleanup-heading">
+            <div><h3 id="system-health-title">系统健康</h3><p>数据库、磁盘、ffmpeg/libass、语音音色与后台任务的真实自检；打开设置时自动刷新。</p></div>
+            <button class="button button-subtle" id="refresh-system-health" type="button">重新自检</button>
+          </div>
+          <div id="system-health-summary" class="system-health-summary" aria-live="polite">正在自检…</div>
+        </section>
         <section class="usage-section" aria-labelledby="backup-export-title">
           <h3 id="backup-export-title">备份与恢复</h3>
           <p>下载当前数据库快照和本地媒体（不含模型凭据）。在线导出时两者不是同一事务；要求同一时间点时，请先停止服务并使用 CLI。</p>
-          <a class="button button-subtle" id="export-backup" href="/api/backup/export">下载完整备份</a>
+          <p id="backup-schedule-summary" class="backup-schedule-summary">正在读取定时备份状态…</p>
+          <div class="backup-actions">
+            <a class="button button-subtle" id="export-backup" href="/api/backup/export">下载完整备份</a>
+            <button class="button button-subtle" id="run-backup-now" type="button">立即生成定时备份</button>
+            <button class="button button-subtle" id="inspect-backup" type="button">检查最近的备份</button>
+            <button class="button button-subtle" id="restore-backup" type="button">恢复到新目录</button>
+          </div>
           <p id="backup-export-status" class="backup-export-status" role="status" aria-live="polite"></p>
         </section>
         <section class="usage-section storage-cleanup" aria-labelledby="storage-cleanup-title">
@@ -114,6 +137,22 @@
         <div class="confirm-dialog-actions">
           <button class="button button-subtle" id="rename-cancel" type="button">取消</button>
           <button class="button button-primary" type="submit">保存名称</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="studio-shot-dialog" class="confirm-dialog" aria-labelledby="studio-shot-title">
+      <form id="studio-shot-form" class="confirm-window">
+        <p class="section-kicker">图片创作 → 镜头关键帧</p>
+        <h2 id="studio-shot-title">设为哪一镜的关键帧</h2>
+        <label class="field-label" for="studio-shot-project">项目</label>
+        <select id="studio-shot-project"></select>
+        <label class="field-label" for="studio-shot-shot">镜头</label>
+        <select id="studio-shot-shot"></select>
+        <p id="studio-shot-note" class="confirm-dialog-message" role="status" aria-live="polite">导入会创建新的关键帧版本，仍需在该镜头里人工确认后才能用于视频。</p>
+        <div class="confirm-dialog-actions">
+          <button class="button button-subtle" id="studio-shot-cancel" type="button">取消</button>
+          <button class="button button-primary" id="studio-shot-confirm" type="submit">导入为关键帧</button>
         </div>
       </form>
     </dialog>
