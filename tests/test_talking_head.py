@@ -76,8 +76,10 @@ def _make_project(store: ProjectStore, shots, **overrides):
 
 def _shots():
     return [
-        {"shot_id": "S01", "duration_seconds": 4, "voiceover": "今天聊一个大模型降温的真实原因。"},
-        {"shot_id": "S02", "duration_seconds": 5, "voiceover": "算力成本比去年涨了三倍。"},
+        {"shot_id": "S01", "duration_seconds": 4,
+         "voiceover": "今天聊一个大模型降温的真实原因。", "screen_text": "成本涨三倍"},
+        {"shot_id": "S02", "duration_seconds": 5,
+         "voiceover": "算力成本比去年涨了三倍。", "screen_text": "会提问大于选模型"},
     ]
 
 
@@ -182,9 +184,12 @@ class StubLipSync:
         # outcomes: ("clip",) 或 ("fail", "原因")
         self.outcomes = list(outcomes)
         self.calls = 0
+        self.subtitles = []
 
-    def render(self, portrait, suffix, audio_path, workdir, index, ffmpeg):
+    def render(self, portrait, suffix, audio_path, workdir, index, ffmpeg,
+               *, screen_text="", font=None):
         self.calls += 1
+        self.subtitles.append(screen_text)
         outcome = self.outcomes.pop(0) if self.outcomes else ("fail", "唇形环境未就绪")
         if outcome[0] == "clip":
             clip = workdir / f"stub-lip-{index:02d}.mp4"
@@ -221,11 +226,9 @@ def _service_with_portrait(tmp_path, **service_kwargs):
     shots = _shots()
     shots[0]["image"] = {"status": "ready", "asset_url": shot_url}
     project = _make_project(store, shots)
-    service = TalkingHeadService(
-        store, assets, FakeVoiceProvider(),
-        ffmpeg_path=shutil.which("ffmpeg") or "/bin/true",
-        runner=_fake_runner, **service_kwargs,
-    )
+    service_kwargs.setdefault("ffmpeg_path", shutil.which("ffmpeg") or "/bin/true")
+    service_kwargs.setdefault("runner", _fake_runner)
+    service = TalkingHeadService(store, assets, FakeVoiceProvider(), **service_kwargs)
     return service, project
 
 
@@ -312,6 +315,7 @@ def test_render_prefers_lipsync_over_static_fallback(tmp_path: Path):
     assert result["simulated"] is False
     assert result["lipsync_notes"] == []
     assert lipsync.calls == 2
+    assert lipsync.subtitles == ["成本涨三倍", "会提问大于选模型"]
 
 
 def test_render_lipsync_partial_failure_degrades_only_that_segment(tmp_path: Path):
@@ -374,6 +378,101 @@ def test_lipsync_config_reads_environment(monkeypatch, tmp_path: Path):
     assert config.timeout_seconds == 42
     assert config.root == tmp_path / "cache" / "Wav2Lip"
     assert config.checkpoint == tmp_path / "cache" / "wav2lip_gan.pth"
+
+
+# ---------- 屏幕文字 ----------
+
+def test_lipsync_renderer_passes_screen_text_to_cli(tmp_path: Path):
+    config = LipSyncConfig(
+        python=tmp_path / "python", script=tmp_path / "cli.py",
+        root=tmp_path / "Wav2Lip", checkpoint=tmp_path / "gan.pth",
+    )
+    for path in (config.python, config.script, config.checkpoint):
+        path.write_bytes(b"x")
+    config.root.mkdir()
+    captured = {}
+
+    def runner(cmd, **kwargs):
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"MP4DATA" * 100)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    renderer = LocalLipSyncRenderer(config, runner=runner)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    audio = tmp_path / "seg.wav"
+    audio.write_bytes(b"RIFF")
+    clip, note = renderer.render(
+        b"PNG", ".png", audio, workdir, 1, "ffmpeg",
+        screen_text="会提问 > 选模型", font="/System/Library/Fonts/STHeiti Medium.ttc",
+    )
+    assert clip is not None and note is None
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--subtitle") + 1] == "会提问 > 选模型"
+    assert cmd[cmd.index("--font") + 1].endswith("STHeiti Medium.ttc")
+
+
+def test_lipsync_renderer_omits_subtitle_flags_when_blank(tmp_path: Path):
+    config = LipSyncConfig(
+        python=tmp_path / "python", script=tmp_path / "cli.py",
+        root=tmp_path / "Wav2Lip", checkpoint=tmp_path / "gan.pth",
+    )
+    for path in (config.python, config.script, config.checkpoint):
+        path.write_bytes(b"x")
+    config.root.mkdir()
+    captured = {}
+
+    def runner(cmd, **kwargs):
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"MP4DATA" * 100)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    renderer = LocalLipSyncRenderer(config, runner=runner)
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    (tmp_path / "seg.wav").write_bytes(b"RIFF")
+    renderer.render(b"PNG", ".png", tmp_path / "seg.wav", workdir, 1, "ffmpeg")
+    assert "--subtitle" not in captured["cmd"]
+    assert "--font" not in captured["cmd"]
+
+
+def test_drawtext_filter_uses_textfile_and_escapes_font(tmp_path: Path):
+    service, _ = _service_with_portrait(tmp_path)
+    expression = service._drawtext_filter("屏幕文字：A > B", 1080, 1920, tmp_path)
+    if expression is None:
+        pytest.skip("本机没有可用中文字体")
+    assert "textfile=" in expression and "drawtext=" in expression
+    assert "屏幕文字" not in expression          # 文本不内联，避免转义地狱
+    assert (tmp_path / "screen-text.txt").read_text(encoding="utf-8") == "屏幕文字：A > B"
+
+
+def test_drawtext_filter_returns_none_for_blank_text(tmp_path: Path):
+    service, _ = _service_with_portrait(tmp_path)
+    assert service._drawtext_filter("   ", 1080, 1920, tmp_path) is None
+
+
+def test_burn_remote_subtitle_failure_keeps_original_clip(tmp_path: Path):
+    """数字人片段已付费生成，字幕转码失败必须保留原片而不是丢段。"""
+    service, _ = _service_with_portrait(tmp_path)
+    clip = tmp_path / "remote.mp4"
+    clip.write_bytes(b"REMOTE_MP4")
+
+    def failing_runner(cmd, **kwargs):
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="drawtext missing")
+
+    service.runner = failing_runner
+    kept = service._burn_remote_subtitle(clip, "字幕", tmp_path, 1)
+    assert kept == clip and kept.read_bytes() == b"REMOTE_MP4"
+
+
+def test_find_ffmpeg_prefers_bundled_binary(tmp_path: Path):
+    """服务层应优先选带 libass 的 ffmpeg，而不是可能缺滤镜的系统版。"""
+    service, _ = _service_with_portrait(tmp_path, ffmpeg_path=None)
+    chosen = service._find_ffmpeg()
+    probe = subprocess.run(
+        [chosen, "-hide_banner", "-filters"], capture_output=True, text=True, check=False
+    )
+    assert "drawtext" in (probe.stdout or "")
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要本机 ffmpeg")

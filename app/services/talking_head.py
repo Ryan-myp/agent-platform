@@ -111,6 +111,7 @@ class LocalLipSyncRenderer:
     def render(
         self, portrait: bytes, portrait_suffix: str, audio_path: Path,
         workdir: Path, index: int, ffmpeg: str,
+        *, screen_text: str = "", font: str | None = None,
     ) -> tuple[Path | None, str | None]:
         """渲染一段；失败返回 (None, 原因)，由调用方降级，不中断整条链路。"""
         if not self.available:
@@ -129,6 +130,10 @@ class LocalLipSyncRenderer:
             "--ffmpeg", ffmpeg,
             "--size", self.config.size,
         ]
+        if screen_text:
+            cmd += ["--subtitle", screen_text]
+        if font:
+            cmd += ["--font", font]
         try:
             completed = self.runner(
                 cmd, capture_output=True, text=True,
@@ -220,10 +225,58 @@ class TalkingHeadService:
     # ---------- ffmpeg 定位 ----------
 
     def _find_ffmpeg(self) -> str:
-        candidate = self.ffmpeg_path or shutil.which("ffmpeg")
-        if not candidate or not Path(candidate).exists():
-            raise TalkingHeadError("本机没有可用的 ffmpeg，无法渲染口播视频。", 503)
-        return candidate
+        """优先用项目自带的 imageio-ffmpeg：它编了 libass/drawtext，能烧中文字幕。
+
+        系统 ffmpeg 常常缺字幕滤镜，此时字幕会静默丢失，因此把它放第二顺位。
+        """
+        if self.ffmpeg_path and Path(self.ffmpeg_path).exists():
+            return str(self.ffmpeg_path)
+        try:
+            import imageio_ffmpeg
+
+            candidate = imageio_ffmpeg.get_ffmpeg_exe()
+            if candidate and Path(candidate).is_file():
+                return str(candidate)
+        except (ImportError, RuntimeError, OSError):
+            pass
+        candidate = shutil.which("ffmpeg")
+        if candidate and Path(candidate).exists():
+            return candidate
+        raise TalkingHeadError("本机没有可用的 ffmpeg，无法渲染口播视频。", 503)
+
+    @staticmethod
+    def _font_path() -> str | None:
+        for candidate in (
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ):
+            if Path(candidate).is_file():
+                return candidate
+        return None
+
+    @classmethod
+    def _drawtext_filter(cls, text: str, width: int, height: int, workdir: Path) -> str | None:
+        """屏幕文字走 textfile，避免中文与标点在 drawtext 里被转义吃掉。"""
+        clean = " ".join((text or "").split())
+        font = cls._font_path()
+        if not clean or not font:
+            return None
+        handle = workdir / "screen-text.txt"
+        handle.write_text(clean, encoding="utf-8")
+
+        def esc(value: str) -> str:
+            return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
+
+        size = max(28, min(88, round(height * 0.032 / 2) * 2))
+        border = max(6, size // 4)
+        return (
+            f"drawtext=fontfile='{esc(font)}':textfile='{esc(str(handle))}':"
+            f"fontcolor=white:fontsize={size}:"
+            f"x=(w-text_w)/2:y=h*0.10:"
+            f"box=1:boxcolor=black@0.45:boxborderw={border}"
+        )
 
     def _probe_duration(self, path: Path) -> float:
         ffmpeg = self._find_ffmpeg()
@@ -316,7 +369,7 @@ class TalkingHeadService:
         self, portrait: bytes, portrait_suffix: str, audio_path: Path,
         duration: float, screen_text: str, workdir: Path, index: int,
     ) -> Path:
-        """本地兜底渲染：静态人像 + 配音 + 轻微推近，产出可播放 mp4。"""
+        """本地兜底渲染：静态人像 + 配音 + 轻微推近 + 屏幕文字，产出可播放 mp4。"""
         ffmpeg = self._find_ffmpeg()
         portrait_path = workdir / f"portrait{portrait_suffix or '.png'}"
         portrait_path.write_bytes(portrait)
@@ -326,11 +379,13 @@ class TalkingHeadService:
             "scale=1080:-2,zoompan=z='min(zoom+0.0006,1.06)':"
             "d=1:s=1080x1920:fps=25"
         )
+        subtitle = self._drawtext_filter(screen_text, 1080, 1920, workdir)
+        video_filter = f"{zoom},{subtitle}" if subtitle else zoom
         cmd = [
             ffmpeg, "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
             "-loop", "1", "-i", str(portrait_path),
             "-i", str(audio_path),
-            "-filter_complex", f"[0:v]{zoom}[v]",
+            "-filter_complex", f"[0:v]{video_filter}[v]",
             "-map", "[v]", "-map", "1:a",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "23", "-pix_fmt", "yuv420p",
             "-c:a", "aac", "-b:a", "128k", "-shortest", "-t", f"{max(duration, 0.5):.2f}",
@@ -372,6 +427,32 @@ class TalkingHeadService:
         return str(url) if url else None
 
     # ---------- 拼接 ----------
+
+    def _burn_remote_subtitle(
+        self, clip: Path, screen_text: str, workdir: Path, index: int
+    ) -> Path:
+        """数字人片段是远端成片，字幕只能二次转码烧入。
+
+        失败时返回原片段：字幕是增强项，不该让已经付费生成的数字人片段作废。
+        """
+        expression = self._drawtext_filter(screen_text, 1080, 1920, workdir)
+        if not expression:
+            return clip
+        output = workdir / f"remote-sub-{index:02d}.mp4"
+        cmd = [
+            self._find_ffmpeg(), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+            "-i", str(clip),
+            "-vf", expression,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-pix_fmt", "yuv420p", "-c:a", "copy", str(output),
+        ]
+        try:
+            result = self.runner(cmd, capture_output=True, text=True, timeout=300, check=False)
+        except (subprocess.SubprocessError, OSError):
+            return clip
+        if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            return clip
+        return output
 
     def _concat(self, clips: list[Path], output: Path, workdir: Path) -> None:
         ffmpeg = self._find_ffmpeg()
@@ -422,14 +503,17 @@ class TalkingHeadService:
                     used_omnihuman += 1
                     local = workdir / f"remote-{index:02d}.mp4"
                     self._download(remote_url, local)
-                    clips.append(local)
+                    clips.append(self._burn_remote_subtitle(
+                        local, segment.screen_text, workdir, index
+                    ))
                     continue
 
                 # 没有数字人凭据时，先试本地唇形同步；失败再退静图推近。
                 lip_clip, note = (None, None)
                 if self.lipsync is not None:
                     lip_clip, note = self.lipsync.render(
-                        portrait, portrait_suffix, audio_path, workdir, index, self._find_ffmpeg()
+                        portrait, portrait_suffix, audio_path, workdir, index, self._find_ffmpeg(),
+                        screen_text=segment.screen_text, font=self._font_path(),
                     )
                 if lip_clip is not None:
                     used_lipsync += 1
