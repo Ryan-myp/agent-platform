@@ -17,6 +17,8 @@
         --root /tmp/wav2lip-src \
         --checkpoint ~/.cache/lipsync/wav2lip_gan.pth \
         --face portrait.png --audio seg.wav --out seg.mp4
+        # 半身手势底片：保留身体动作，只逐帧替换嘴部
+        --face portrait.png --video base.mp4 --audio seg.wav --out seg.mp4
 
 输出 JSON 到 stdout，便于上层服务解析（成功/降级/原因）。
 """
@@ -60,18 +62,20 @@ def _wav_duration(path: Path) -> float:
         return 0.0
 
 
-def _detect_box(root: Path, image, device: str):
+def _detect_box(root: Path, image, device: str, *, detector=None, cascade=None):
     """优先用 Wav2Lip 自带的 S3FD；权重缺失或失败时退回 OpenCV 自带 Haar。
 
     注意 get_detections_for_batch 内部做 ``images[..., ::-1]``，
     必须传 numpy 数组而不是 list，否则会报 tuple 索引错误。
+    视频模式下 detector / cascade 由调用方复用，避免每帧重新加载模型。
     """
     sys.path.insert(0, str(root))
     try:
         import numpy as np
-        from face_detection import FaceAlignment, LandmarksType
+        if detector is None:
+            from face_detection import FaceAlignment, LandmarksType
 
-        detector = FaceAlignment(LandmarksType._2D, device=device, verbose=False)
+            detector = FaceAlignment(LandmarksType._2D, device=device, verbose=False)
         boxes = detector.get_detections_for_batch(np.array([image]))
         box = boxes[0] if boxes else None
         if box is not None:
@@ -81,9 +85,10 @@ def _detect_box(root: Path, image, device: str):
 
     import cv2
 
-    cascade = cv2.CascadeClassifier(
-        os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
-    )
+    if cascade is None:
+        cascade = cv2.CascadeClassifier(
+            os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        )
     gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
     found = cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(80, 80))
     if len(found) == 0:
@@ -91,6 +96,16 @@ def _detect_box(root: Path, image, device: str):
     # 取面积最大的那张脸
     x, y, w, h = max(found, key=lambda item: item[2] * item[3])
     return (int(x), int(y), int(x + w), int(y + h)), "haar"
+
+
+def _smooth_box(previous, current, alpha: float = 0.35):
+    """短间隔检测之间做轻度平滑，避免嘴唇补丁因检测框抖动而横跳。"""
+    if previous is None:
+        return current
+    return tuple(
+        round(old * (1.0 - alpha) + new * alpha)
+        for old, new in zip(previous[:4], current[:4])
+    )
 
 
 def _crop_box(box, shape, pads) -> tuple[int, int, int, int]:
@@ -274,10 +289,13 @@ def _install_librosa_compat() -> None:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="静图 + 音频 → 唇形对齐视频")
+    parser = argparse.ArgumentParser(description="静图/视频底片 + 音频 → 唇形对齐视频")
     parser.add_argument("--root", required=True, help="Wav2Lip 仓库路径")
     parser.add_argument("--checkpoint", required=True, help="wav2lip(_gan).pth 路径")
     parser.add_argument("--face", required=True, help="出镜人像（png/jpg）")
+    parser.add_argument("--video", default="", help="可选：半身出镜底片 mp4；保留身体与手势，只驱动嘴部")
+    parser.add_argument("--detect-interval", type=int, default=10,
+                        help="视频底片每隔多少帧重新检测人脸；0 表示只检测首帧")
     parser.add_argument("--audio", required=True, help="配音 wav（任意采样率，脚本内重采样）")
     parser.add_argument("--out", required=True, help="输出 mp4")
     parser.add_argument("--fps", type=int, default=25)
@@ -328,11 +346,83 @@ def main() -> int:
     if image is None:
         return _fail("face_unreadable", f"无法解码人像：{face_path}")
 
-    box, detector_name = _detect_box(root, image, args.device)
+    # 有视频底片时，身体、手势、镜头运动全部来自底片；Wav2Lip 只逐帧改嘴。
+    # 底片比音频短时重复最后一帧，比音频长时按目标 fps 采样，避免口播被截断。
+    capture = None
+    video_path = Path(args.video).expanduser().resolve() if args.video else None
+    source_fps = float(args.fps)
+    source_frame = image
+    if video_path is not None:
+        if not video_path.is_file():
+            return _fail("video_missing", f"找不到视频底片：{video_path}")
+        capture = cv2.VideoCapture(str(video_path))
+        ok, first = capture.read()
+        if not ok or first is None:
+            capture.release()
+            return _fail("video_unreadable", f"无法解码视频底片：{video_path}")
+        source_frame = first
+        source_fps = float(capture.get(cv2.CAP_PROP_FPS) or args.fps)
+        if source_fps <= 0:
+            source_fps = float(args.fps)
+
+    # 检测器在视频模式下只加载一次；后续按 interval 复检，中间帧复用上一框。
+    detector = None
+    cascade = None
+    if video_path is not None:
+        try:
+            import numpy as np
+            from face_detection import FaceAlignment, LandmarksType
+
+            detector = FaceAlignment(LandmarksType._2D, device=args.device, verbose=False)
+        except Exception:  # noqa: BLE001 - 缺 S3FD 时退 Haar
+            detector = None
+        cascade = cv2.CascadeClassifier(
+            os.path.join(cv2.data.haarcascades, "haarcascade_frontalface_default.xml")
+        )
+
+    box, detector_name = _detect_box(
+        root, source_frame, args.device, detector=detector, cascade=cascade
+    )
     if box is None:
-        return _fail("no_face", "人像里没检测到正面人脸，建议换一张更清楚的正脸照")
-    x1, y1, x2, y2 = _crop_box(box, image.shape, args.pads)
+        if capture is not None:
+            capture.release()
+        return _fail("no_face", "出镜素材里没检测到正面人脸，建议换一张更清楚的正脸照")
+    last_box = tuple(float(value) for value in box[:4])
+    video_state = {"index": 0, "frame": source_frame.copy(), "ended": False}
+
+    def read_source_frame(target_index: int):
+        """按目标时间轴读取底片帧；结束后保持最后一帧，保证音频完整。"""
+        nonlocal last_box
+        if capture is None:
+            return image.copy(), None, False
+        desired = int(target_index * source_fps / float(max(args.fps, 1)))
+        while video_state["index"] < desired and not video_state["ended"]:
+            ok, next_frame = capture.read()
+            if not ok or next_frame is None:
+                video_state["ended"] = True
+                break
+            video_state["frame"] = next_frame
+            video_state["index"] += 1
+        should_detect = (
+            args.detect_interval > 0
+            and target_index > 0
+            and target_index % args.detect_interval == 0
+        )
+        detected_name = None
+        if should_detect:
+            found, found_name = _detect_box(
+                root, video_state["frame"], args.device,
+                detector=detector, cascade=cascade,
+            )
+            if found is not None:
+                last_box = _smooth_box(last_box, found)
+                detected_name = found_name
+        return video_state["frame"].copy(), last_box, detected_name
+
+    x1, y1, x2, y2 = _crop_box(last_box, source_frame.shape, args.pads)
     if x2 - x1 < 40 or y2 - y1 < 40:
+        if capture is not None:
+            capture.release()
         return _fail("face_too_small", f"检测到的人脸太小：{x2 - x1}x{y2 - y1}")
 
     # 音频统一到 16k 单声道：Wav2Lip 的训练采样率
@@ -355,9 +445,6 @@ def main() -> int:
         index += 1
 
     total_frames = len(mel_chunks)
-    face_crop = image[y1:y2, x1:x2].copy()
-    crop_size = (x2 - x1, y2 - y1)
-    blend = _blend_mask(crop_size, blend_start=args.blend_start)
 
     model = Wav2Lip()
     state = torch.load(str(checkpoint), map_location="cpu")
@@ -373,12 +460,12 @@ def main() -> int:
     writer_cmd = [
         ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "bgr24",
-        "-s", f"{image.shape[1]}x{image.shape[0]}",
+        "-s", f"{source_frame.shape[1]}x{source_frame.shape[0]}",
         "-r", str(args.fps), "-i", "-",
         "-i", str(audio_path),
     ]
     video_filters = []
-    output_width, output_height = image.shape[1], image.shape[0]
+    output_width, output_height = source_frame.shape[1], source_frame.shape[0]
     if args.size:
         width, _, height = args.size.partition("x")
         if not (width.isdigit() and height.isdigit()):
@@ -415,12 +502,26 @@ def main() -> int:
     )
 
     broken = None
+    render_error = None
     try:
+        blend_cache = {}
         for offset in range(0, total_frames, args.batch):
             chunk = mel_chunks[offset: offset + args.batch]
             faces = []
             masked = []
-            for _ in chunk:
+            frame_meta = []
+            for local, _ in enumerate(chunk):
+                frame_index = offset + local
+                frame, current_box, _ = read_source_frame(frame_index)
+                fx1, fy1, fx2, fy2 = _crop_box(current_box, frame.shape, args.pads)
+                if fx2 - fx1 < 40 or fy2 - fy1 < 40:
+                    raise ValueError(f"第 {frame_index} 帧人脸太小：{fx2 - fx1}x{fy2 - fy1}")
+                face_crop = frame[fy1:fy2, fx1:fx2].copy()
+                crop_size = (fx2 - fx1, fy2 - fy1)
+                if crop_size not in blend_cache:
+                    blend_cache[crop_size] = _blend_mask(
+                        crop_size, blend_start=args.blend_start
+                    )
                 resized = cv2.resize(face_crop, (IMG_SIZE, IMG_SIZE))
                 masked_face = resized.copy()
                 # 必须遮「下半张脸」（行），不是「右半张脸」（列）。
@@ -429,6 +530,7 @@ def main() -> int:
                 masked_face[IMG_SIZE // 2:, :] = 0
                 faces.append(resized)
                 masked.append(masked_face)
+                frame_meta.append((frame, face_crop, crop_size, fx1, fy1, fx2, fy2))
             audio_batch = torch.FloatTensor(np.array(chunk)).unsqueeze(1).to(device)
             face_batch = torch.FloatTensor(np.array(masked)).transpose(2, 3).transpose(1, 2) / 255.0
             ref_batch = torch.FloatTensor(np.array(faces)).transpose(2, 3).transpose(1, 2) / 255.0
@@ -437,24 +539,30 @@ def main() -> int:
                 prediction = model(audio_batch, model_input)
             prediction = prediction.cpu().numpy().transpose(0, 2, 3, 1) * 255
             for local, pred in enumerate(prediction):
-                frame = image.copy()
-                # 只融下半张脸：上半部分保留原图锐度，模型结果先做轻度
+                frame, face_crop, crop_size, fx1, fy1, fx2, fy2 = frame_meta[local]
+                # 只融下半张脸：上半部分保留当前视频帧的锐度，模型结果先做轻度
                 # unsharp 补偿 96×96 放大丢掉的高频，再按权重融合。
                 predicted = cv2.resize(
                     pred.astype(np.float32), crop_size, interpolation=cv2.INTER_CUBIC
                 )
                 predicted = _sharpen(predicted, amount=args.sharpen)
+                blend = blend_cache[crop_size]
                 blended = predicted * blend + face_crop.astype(np.float32) * (1.0 - blend)
-                frame[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
-                frame = _camera_motion(
-                    frame, offset + local, total_frames, args.fps, args.motion
-                )
+                frame[fy1:fy2, fx1:fx2] = np.clip(blended, 0, 255).astype(np.uint8)
+                if video_path is None:
+                    frame = _camera_motion(
+                        frame, offset + local, total_frames, args.fps, args.motion
+                    )
                 writer.stdin.write(frame.tobytes())
+    except ValueError as exc:
+        render_error = str(exc)
     except BrokenPipeError as exc:
         # ffmpeg 启动即失败（滤镜/字体/编码器问题）时，把它的 stderr 带出来，
         # 否则上层只看到一个莫名其妙的 BrokenPipe，排查无从下手。
         broken = exc
     finally:
+        if capture is not None:
+            capture.release()
         if subtitle_tmp is not None:
             try:
                 subtitle_tmp.unlink(missing_ok=True)
@@ -465,6 +573,8 @@ def main() -> int:
         stderr = writer.stderr.read().decode("utf-8", "ignore") if writer.stderr else ""
         code = writer.wait()
 
+    if render_error is not None:
+        return _fail("face_tracking_failed", render_error)
     if code != 0 or broken is not None:
         detail = stderr[-800:] or f"ffmpeg 提前退出（{type(broken).__name__}）"
         return _fail("ffmpeg_failed", detail)
@@ -480,7 +590,9 @@ def main() -> int:
         "duration_seconds": round(_wav_duration(audio_path), 3),
         "face_box": [x1, y1, x2, y2],
         "detector": detector_name,
-        "motion": args.motion,
+        "motion": 0.0 if video_path is not None else args.motion,
+        "source": "video" if video_path is not None else "portrait",
+        "source_fps": round(source_fps, 3) if video_path is not None else None,
         "subtitle_burned": bool(subtitle_expression),
         "font": args.font or next((p for p in FONT_CANDIDATES if Path(p).is_file()), ""),
     }, ensure_ascii=False))
