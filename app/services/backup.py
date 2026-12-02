@@ -32,6 +32,22 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _ensure_dir(path: Path) -> None:
+    """Idempotently create a directory, tolerating an already-existing one.
+
+    Checking first avoids redundant mkdir calls and keeps the code correct even
+    on platforms where ``mkdir(exist_ok=True)`` is reported as EEXIST (e.g. a
+    sandboxed filesystem shim). A concurrent creation race is still tolerated.
+    """
+    if path.is_dir():
+        return
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except FileExistsError as error:
+        if not path.is_dir():
+            raise BackupError(f"无法创建目录：{path}") from error
+
+
 def _safe_archive_name(name: str) -> str:
     if not name or "\x00" in name or "\\" in name or ":" in name:
         raise BackupError("备份中包含不安全的文件路径。")
@@ -104,7 +120,7 @@ def create_backup_archive(
     if output_path.exists() or output_path.is_symlink():
         raise BackupError("备份文件已存在；请指定新的输出路径，避免覆盖已有备份。")
 
-    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir(output_path.parent)
     resolved_output = output_path.resolve()
     resolved_database = database_path.resolve()
     if resolved_output == resolved_database:
@@ -269,7 +285,7 @@ def _extract_verified(
     *,
     max_remaining_bytes: int,
 ) -> int:
-    target.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir(target.parent)
     digest = hashlib.sha256()
     size = 0
     try:
@@ -303,7 +319,7 @@ def restore_backup_archive(
     if max_total_bytes <= 0:
         raise BackupError("解压大小限制必须大于 0。")
 
-    target_directory.parent.mkdir(parents=True, exist_ok=True)
+    _ensure_dir(target_directory.parent)
     target_directory = target_directory.parent.resolve() / target_directory.name
     staging = Path(tempfile.mkdtemp(prefix=f".{target_directory.name}.restore-", dir=target_directory.parent))
     try:
@@ -325,7 +341,7 @@ def restore_backup_archive(
                 database = staging / DATABASE_FILENAME
                 if not database.is_file():
                     raise BackupError("恢复后的数据库文件缺失。")
-                (staging / "media").mkdir(exist_ok=True)
+                _ensure_dir(staging / "media")
                 try:
                     connection = sqlite3.connect(f"{database.as_uri()}?mode=ro", uri=True)
                     try:

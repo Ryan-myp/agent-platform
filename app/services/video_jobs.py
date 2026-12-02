@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
@@ -21,17 +22,56 @@ def _now_iso() -> str:
 class VideoJobWorker:
     """Single-process worker that resumes durable video submission and polling jobs."""
 
-    def __init__(self, workflow: WorkflowService, store: ProjectStore):
+    def __init__(self, workflow: WorkflowService, store: ProjectStore, *, lease_seconds: int = 900):
         self.workflow = workflow
         self.store = store
+        self.lease_seconds = max(60, int(lease_seconds))
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._start_lock = threading.Lock()
+        self._cycles = 0
+        self._last_cycle_at: str | None = None
+        self._last_reap_at: str | None = None
 
     @property
     def is_running(self) -> bool:
         return bool(self._thread and self._thread.is_alive() and not self._stop.is_set())
+
+    @property
+    def heartbeat(self) -> dict[str, object]:
+        return {
+            "running": self.is_running,
+            "cycles": self._cycles,
+            "last_cycle_at": self._last_cycle_at,
+            "last_reap_at": self._last_reap_at,
+            "lease_seconds": self.lease_seconds,
+        }
+
+    def reap_stale_jobs(self, *, now: datetime | None = None) -> list[dict[str, object]]:
+        """Mark submissions stuck past the lease as interrupted instead of leaving the queue blocked."""
+        moment = now or datetime.now(timezone.utc)
+        reaped: list[dict[str, object]] = []
+        for job in self.store.list_video_jobs({"submitting"}):
+            try:
+                updated = datetime.fromisoformat(str(job.get("updated_at")))
+            except (TypeError, ValueError):
+                continue
+            if (moment - updated).total_seconds() < self.lease_seconds:
+                continue
+            try:
+                self.workflow._mark_video_job_interrupted(
+                    job,
+                    f"视频任务提交超过 {self.lease_seconds} 秒没有进展（可能服务中断或网络挂起），已标记中断。"
+                    "请先核对供应商任务，再决定是否重试。",
+                )
+            except Exception:
+                logger.exception("Failed to reap stale video job %s", job.get("id"))
+                continue
+            reaped.append(job)
+        if reaped:
+            self._last_reap_at = moment.isoformat()
+        return reaped
 
     def start(self) -> None:
         with self._start_lock:
@@ -88,7 +128,16 @@ class VideoJobWorker:
             )
 
     def _run(self) -> None:
+        last_reap = 0.0
         while not self._stop.is_set():
+            self._cycles += 1
+            self._last_cycle_at = _now_iso()
+            if time.monotonic() - last_reap >= 60.0:
+                last_reap = time.monotonic()
+                try:
+                    self.reap_stale_jobs()
+                except Exception:
+                    logger.exception("Stale video job reaper failed")
             try:
                 processed = self.process_once()
             except Exception:

@@ -154,6 +154,7 @@ class ProjectTransferService:
                 if "project-reviews.json" in infos else []
             )
             self._validate_review_records(reviews, str(project["id"]))
+            self._validate_revision_plans(project, reviews, str(project["id"]))
 
             source_media_keys = self._collect_media_keys([project, messages, attachments, series_bundle])
             archived_media_keys = {name.removeprefix("media/") for name in declared if name.startswith("media/")}
@@ -180,6 +181,11 @@ class ProjectTransferService:
                 imported_project["episode_number"] = None
                 warnings.append("原系列信息未包含在导入包中，已解除系列关联。")
 
+            brand_kit_id = imported_project.get("brand_kit_id")
+            if brand_kit_id and not self.store.get_brand_kit(str(brand_kit_id)):
+                imported_project["brand_kit_id"] = None
+                warnings.append("项目中的品牌资料快照已保留；源资料包不在当前工作区，已解除实时关联。")
+
             now = datetime.now(timezone.utc).isoformat()
             new_project_id = str(uuid4())
             imported_project["id"] = new_project_id
@@ -203,9 +209,13 @@ class ProjectTransferService:
                 self._rewrite_local_media(imported_messages, media_url_map)
                 self._rewrite_local_media(imported_attachments, media_url_map)
                 self._remap_chat(imported_messages, imported_attachments, attachment_id_map, new_project_id)
+                review_id_map = {str(review["id"]): str(uuid4()) for review in imported_reviews}
                 for review in imported_reviews:
-                    review["id"] = str(uuid4())
+                    review["id"] = review_id_map[str(review["id"])]
                     review["project_id"] = new_project_id
+                for plan in imported_project.get("review_revision_plans", []):
+                    plan["id"] = str(uuid4())
+                    plan["source_review_id"] = review_id_map[str(plan["source_review_id"])]
                 self._rewrite_local_media(imported_series, media_url_map)
                 self._rewrite_local_media(imported_series_assets, media_url_map)
 
@@ -346,6 +356,56 @@ class ProjectTransferService:
             seen.add(record_id)
 
     @staticmethod
+    def _validate_revision_plans(project: dict[str, Any], reviews: list[dict[str, Any]], source_project_id: str) -> None:
+        plans = project.get("review_revision_plans", [])
+        if not isinstance(plans, list) or len(plans) > 500:
+            raise ProjectTransferError("项目导入包中的审阅修订计划无效。")
+        if plans and project.get("mode") != "workflow":
+            raise ProjectTransferError("审阅修订计划仅适用于创作流程项目。")
+        review_by_id = {str(review["id"]): review for review in reviews}
+        seen_plan_ids: set[str] = set()
+        seen_review_ids: set[str] = set()
+
+        def valid_timestamp(value: Any) -> bool:
+            if not isinstance(value, str) or len(value) > 64:
+                return False
+            try:
+                return datetime.fromisoformat(value.replace("Z", "+00:00")).tzinfo is not None
+            except ValueError:
+                return False
+
+        for plan in plans:
+            if not isinstance(plan, dict):
+                raise ProjectTransferError("项目导入包包含无效审阅修订计划。")
+            plan_id = plan.get("id")
+            source_review_id = plan.get("source_review_id")
+            target_type = plan.get("target_type")
+            target_id = plan.get("target_id", "")
+            source_revision = plan.get("source_revision")
+            instruction = plan.get("instruction")
+            status = plan.get("status")
+            review = review_by_id.get(str(source_review_id)) if isinstance(source_review_id, str) else None
+            applied = status == "applied"
+            if (
+                not isinstance(plan_id, str) or not plan_id or len(plan_id) > 80 or plan_id in seen_plan_ids
+                or not isinstance(source_review_id, str) or source_review_id in seen_review_ids
+                or not review or review.get("project_id") != source_project_id
+                or review.get("decision") != "revision_requested"
+                or not isinstance(target_type, str) or target_type not in {"script", "storyboard"}
+                or not isinstance(target_id, str) or target_type != review.get("target_type") or target_id != review.get("target_id", "")
+                or target_id != "" or source_revision != review.get("target_revision")
+                or not isinstance(source_revision, str) or not _HASH_PATTERN.fullmatch(source_revision)
+                or not isinstance(instruction, str) or not instruction.strip() or len(instruction) > 2000
+                or not isinstance(status, str) or status not in {"draft", "queued", "applied", "stale"}
+                or not valid_timestamp(plan.get("created_at")) or not valid_timestamp(plan.get("updated_at"))
+                or (applied and (not valid_timestamp(plan.get("applied_at")) or not isinstance(plan.get("applied_revision"), str) or not _HASH_PATTERN.fullmatch(plan["applied_revision"])))
+                or (not applied and (plan.get("applied_at") is not None or plan.get("applied_revision") is not None))
+            ):
+                raise ProjectTransferError("项目导入包包含无效审阅修订计划。")
+            seen_plan_ids.add(plan_id)
+            seen_review_ids.add(source_review_id)
+
+    @staticmethod
     def _validate_project_data(project: Any, messages: Any, attachments: Any, series_bundle: Any) -> None:
         if not isinstance(project, dict) or not isinstance(project.get("id"), str) or not project["id"]:
             raise ProjectTransferError("导入包中的项目记录无效。")
@@ -421,7 +481,9 @@ class ProjectTransferService:
                 for key in TASK_KEYS:
                     value.pop(key, None)
                 value.pop("provider_status", None)
-            for item in value.values():
+            for key, item in value.items():
+                if key == "review_revision_plans":
+                    continue
                 found = ProjectTransferService._sanitize_tasks(item) or found
         elif isinstance(value, list):
             for item in value:

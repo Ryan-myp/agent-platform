@@ -4,6 +4,7 @@ import copy
 import hashlib
 import html
 import json
+import math
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -86,6 +87,27 @@ class DeliveryService:
         else:
             files["04-shot-plan.md"] = "# 镜头任务\n\n当前步骤尚无内容。\n".encode("utf-8")
 
+        # 字幕是交付物的一部分：台词/旁白/屏幕文字应随包给出去，而不是只烧在视频里
+        video_item = workflow.get("video") if isinstance(workflow.get("video"), dict) else {}
+        final_meta = video_item.get("final_video") if isinstance(video_item.get("final_video"), dict) else {}
+        snapshot = final_meta.get("subtitle_cues") if isinstance(final_meta.get("subtitle_cues"), list) else None
+        if snapshot:
+            # 合成时写下的快照与成片时间轴一一对应，优先于按当前内容重算
+            subtitle_cues = [dict(item) for item in snapshot if isinstance(item, dict)]
+        else:
+            try:
+                subtitle_cues = VideoAssemblyService._subtitle_cues(
+                    project, VideoAssemblyService._timeline_durations(project)
+                )
+            except VideoAssemblyError:
+                subtitle_cues = []
+        has_subtitles = bool(subtitle_cues)
+        if has_subtitles:
+            files["07-subtitles.srt"] = VideoAssemblyService._render_srt(subtitle_cues).encode("utf-8")
+            files["07-subtitles.ass"] = VideoAssemblyService._render_ass(
+                subtitle_cues, *VideoAssemblyService._subtitle_canvas(project)
+            ).encode("utf-8")
+
         video = workflow.get("video") if isinstance(workflow.get("video"), dict) else {}
         video_shots = video.get("shots") if isinstance(video.get("shots"), list) else []
         final_video = video.get("final_video") if isinstance(video.get("final_video"), dict) else {}
@@ -131,6 +153,10 @@ class DeliveryService:
                 "合成 MP4 文件校验失败，请重新合成。"
                 if final_integrity_failed else "镜头片段或剪辑顺序已更改，请重新合成。"
             )
+        duration_summary = self._duration_summary(
+            final_video if final_is_current else {},
+            project.get("brief") if final_is_current else {},
+        )
         production_report = {
             "format": DELIVERY_FORMAT,
             "version": DELIVERY_VERSION,
@@ -150,9 +176,15 @@ class DeliveryService:
                 "status": final_video_status,
                 "stale_reason": final_video_stale_reason,
                 "included": self._is_packaged(final_video.get("asset_url"), media_paths) if final_is_current else False,
+                **duration_summary,
+                "duration_planned_seconds": final_video.get("duration_planned_seconds") if final_is_current else None,
+                "duration_gaps": final_video.get("duration_gaps") if final_is_current else None,
                 "size_bytes": final_video.get("size_bytes") if final_is_current else None,
-                "duration_seconds": final_video.get("duration_seconds") if final_is_current else None,
                 "sha256": final_video.get("sha256") if final_is_current else None,
+                "narration_shots": final_video.get("narration_shots") if final_is_current else None,
+                "narration_provider": final_video.get("narration_provider") if final_is_current else None,
+                "narration_overflow": final_video.get("narration_overflow") if final_is_current else None,
+                "narration_holds": final_video.get("narration_holds") if final_is_current else None,
             },
             "review_count": len(review_records),
             "current_review_count": sum(bool(item.get("is_current")) for item in review_records),
@@ -172,7 +204,10 @@ class DeliveryService:
         files["production-report.json"] = self._json_bytes(production_report)
         files["review-history.json"] = self._json_bytes(review_records)
         files["05-review-history.md"] = self._review_markdown(review_records).encode("utf-8")
-        files["README.md"] = self._readme(project, stage_report, video_shots, media_report, len(review_records)).encode("utf-8")
+        files["README.md"] = self._readme(
+            project, stage_report, video_shots, media_report, len(review_records),
+            has_subtitles=has_subtitles, duration_summary=duration_summary,
+        ).encode("utf-8")
 
         if len(files) + len(media_paths) > MAX_BUNDLE_MEMBERS:
             raise DeliveryPackageError("交付包文件数量超过限制。", status_code=413)
@@ -193,6 +228,26 @@ class DeliveryService:
             "version": DELIVERY_VERSION,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "project_id": project_id,
+            # 交付包要能自解释：拿到 zip 不看工作台也能知道成片规格、字幕状态与质检结果
+            "summary": {
+                "title": str(project.get("title") or "未命名项目"),
+                **duration_summary,
+                "duration_planned_seconds": final_video.get("duration_planned_seconds") if final_is_current else None,
+                "width": final_video.get("width") if final_is_current else None,
+                "height": final_video.get("height") if final_is_current else None,
+                "subtitles_burned": final_video.get("subtitles_burned") if final_is_current else None,
+                "subtitle_cue_count": len(subtitle_cues) if has_subtitles else 0,
+                "subtitle_warning": final_video.get("subtitle_warning") if final_is_current else None,
+                "shots": [
+                    {
+                        "shot_id": str(shot.get("shot_id") or ""),
+                        "duration_seconds": shot.get("duration_seconds"),
+                        "quality_warnings": list((shot.get("video") or {}).get("quality_warnings") or []),
+                    }
+                    for shot in video_shots
+                    if isinstance(shot, dict)
+                ],
+            },
             "files": records,
         })
         if total_size + len(manifest_bytes) > MAX_BUNDLE_BYTES:
@@ -369,7 +424,33 @@ class DeliveryService:
         return "\n".join(lines)
 
     @staticmethod
-    def _readme(project: dict[str, Any], stages: list[dict[str, Any]], shots: list[Any], media: list[dict[str, Any]], review_count: int) -> str:
+    def _positive_duration(value: Any) -> float | None:
+        if isinstance(value, bool):
+            return None
+        try:
+            seconds = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return round(seconds, 3) if math.isfinite(seconds) and seconds > 0 else None
+
+    @classmethod
+    def _duration_summary(cls, final_video: dict[str, Any], brief: Any) -> dict[str, float | None]:
+        brief = brief if isinstance(brief, dict) else {}
+        actual = cls._positive_duration(final_video.get("duration_seconds"))
+        target = cls._positive_duration(final_video.get("duration_target_seconds"))
+        if target is None:
+            target = cls._positive_duration(brief.get("duration_seconds"))
+        delta = round(actual - target, 3) if actual is not None and target is not None else None
+        percent = round(delta / target * 100, 1) if delta is not None and target else None
+        return {
+            "duration_seconds": actual,
+            "duration_target_seconds": target,
+            "duration_delta_seconds": delta,
+            "duration_delta_percent": percent,
+        }
+
+    @staticmethod
+    def _readme(project: dict[str, Any], stages: list[dict[str, Any]], shots: list[Any], media: list[dict[str, Any]], review_count: int, *, has_subtitles: bool = False, duration_summary: dict[str, Any] | None = None) -> str:
         title = DeliveryService._markdown_text(project.get("title") or "未命名项目")
         brief = project.get("brief") if isinstance(project.get("brief"), dict) else {}
         track = "短剧 / 漫剧" if project.get("track") == "drama" else "品牌营销视频"
@@ -385,10 +466,24 @@ class DeliveryService:
         )
         local_media = sum(bool(item.get("file")) for item in media)
         external_media = sum(item.get("reason") == "remote_url_not_downloaded" for item in media)
+        duration_summary = duration_summary if isinstance(duration_summary, dict) else {}
+        actual_duration = DeliveryService._positive_duration(duration_summary.get("duration_seconds"))
+        target_duration = DeliveryService._positive_duration(duration_summary.get("duration_target_seconds"))
+        duration_note = ""
+        if actual_duration is not None and target_duration is not None:
+            delta = actual_duration - target_duration
+            percent = delta / target_duration * 100
+            duration_note = (
+                f"**时长核对：** 目标 {target_duration:.2f} 秒 / 实长 {actual_duration:.2f} 秒 "
+                f"/ 差值 {delta:+.2f} 秒（{percent:+.1f}%）  \n"
+            )
+        elif actual_duration is not None:
+            duration_note = f"**成片实长：** {actual_duration:.2f} 秒  \n"
         return (
             f"# {title}\n\n"
             f"**类型：** {track}{episode_label}  \n"
             f"**目标时长：** {DeliveryService._markdown_text(brief.get('duration_seconds'))} 秒  \n"
+            f"{duration_note}"
             f"**平台：** {DeliveryService._markdown_text(brief.get('platform'))}\n\n"
             "## 交付内容\n\n"
             "- `01-script.md`：脚本（如果尚未生成，会标明无内容）\n"
@@ -398,7 +493,11 @@ class DeliveryService:
             "- `manual-storyboard.md`：无需模型的手工分镜卡片（如已创建）\n"
             "- `production-report.json`：机器可读的制作状态摘要\n"
             "- `05-review-history.md` / `review-history.json`：绑定内容版本的审阅历史\n"
-            "- `media/`：工作台本地保存且被项目引用的图片 / 视频；如有当前有效的本地合成视频，也会包含最终 MP4\n\n"
+            + (
+                "- `07-subtitles.srt` / `07-subtitles.ass`：与成片一致的字幕（SRT 供上传平台，ASS 带说话人分色）\n"
+                if has_subtitles else ""
+            )
+            + "- `media/`：工作台本地保存且被项目引用的图片 / 视频；如有当前有效的本地合成视频，也会包含最终 MP4\n\n"
             "## 步骤状态\n\n"
             "| 步骤 | 状态 | 内容 |\n|---|---|---|\n"
             f"{stage_rows}\n\n"
