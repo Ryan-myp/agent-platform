@@ -136,7 +136,12 @@ def test_production_canvas_walks_workflow_subtitles_and_delivery_without_provide
 
             page.get_by_role("button", name="打开分镜步骤").click()
             expect(page.get_by_role("heading", name="分镜", exact=True)).to_be_visible()
-            page.get_by_role("button", name="2D 制作预演").click()
+            page.get_by_role("button", name="返回2D制作预演").click()
+            expect(page.get_by_role("heading", name="从项目设定到交付")).to_be_visible()
+            page.get_by_role("button", name="打开手工分镜").first.click()
+            expect(page.locator("[data-canvas-back]")).to_have_text("返回2D制作预演")
+            page.locator("[data-canvas-back]").click()
+            expect(page.get_by_role("heading", name="从项目设定到交付")).to_be_visible()
             page.get_by_role("button", name="打开手工分镜").first.click()
             page.get_by_role("button", name="添加第一个镜头").click()
             page.locator('[data-canvas-card] [data-canvas-field="title"]').fill("手工补充镜头")

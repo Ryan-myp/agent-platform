@@ -17,6 +17,7 @@ import uvicorn
 from app.config import Settings
 from app.main import create_app
 from app.providers.catalog import ModelCatalog
+from app.providers.media import ImageSubmissionUncertainError
 from app.providers.text import ChatResult
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -63,12 +64,17 @@ def start_isolated_app(
     monkeypatch: pytest.MonkeyPatch,
     *,
     video_provider=None,
+    image_provider=None,
     daily_limit: int = 0,
 ):
     monkeypatch.setattr("app.services.chat.create_text_provider", lambda profile, api_key: FakeTextProvider())
     monkeypatch.setattr("app.services.workflow.create_text_provider", lambda profile, api_key: FakeTextProvider())
     catalog_path = ROOT / "config" / "models.json"
     catalog = ModelCatalog.load(catalog_path)
+    if video_provider is not None:
+        test_defaults = dict(catalog.defaults)
+        test_defaults["video"] = "agnes-video"
+        catalog = ModelCatalog(list(catalog.profiles.values()), test_defaults)
     settings = Settings(
         database_path=tmp_path / "e2e.db",
         model_catalog_path=catalog_path,
@@ -77,7 +83,9 @@ def start_isolated_app(
         media_generation_daily_limit=daily_limit,
         video_job_timeout_seconds=60,
     )
-    application = create_app(settings=settings, video_provider=video_provider)
+    application = create_app(
+        settings=settings, video_provider=video_provider, image_provider=image_provider
+    )
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -206,6 +214,9 @@ def test_browser_chat_workflow_archive_and_mobile_regression(tmp_path, monkeypat
             form.locator('input[name="platform"]').fill("短视频平台")
             form.locator('input[name="duration_seconds"]').fill("30")
             form.locator('input[name="style"]').fill("真实、温暖")
+            form.locator('input[name="marketing_gate_mode"]').evaluate(
+                "(node) => { node.value = 'legacy'; }"
+            )
             form.locator('button[type="submit"]').click()
             expect(page.locator("#generate-stage")).to_be_visible()
             page.locator("#generate-stage").click()
@@ -238,6 +249,54 @@ def test_browser_chat_workflow_archive_and_mobile_regression(tmp_path, monkeypat
             assert not external_requests, external_requests
             assert not page_errors, page_errors
             assert not http_errors, http_errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_renders_usage_diagnostics_and_video_review_sheet(tmp_path, monkeypatch):
+    base, server, server_thread, application = start_isolated_app(tmp_path, monkeypatch)
+    application.state.usage.record(
+        project_id=None, modality="text", model_id="agnes-text", operation="chat",
+        status="failed", error_category="provider_error", error_detail="invalid model",
+        provider_status_code=400, provider_request_id="req-e2e-400",
+    )
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1280, "height": 900})
+            page.route("**/media/**", lambda route: route.fulfill(status=200, content_type="image/png", body=b""))
+            page.goto(base, wait_until="networkidle")
+            page.get_by_role("button", name="用量与存储").click()
+            page.evaluate("""() => {
+              state.project = {};
+              state.config = { model_profiles: [], defaults: {} };
+              const fixture = {
+                shot_id: "S99", duration_seconds: 5, aspect_ratio: "9:16",
+                purpose: "复核动作连续性", visual_description: "人物操作设备",
+                image: { status: "pending" },
+                video: {
+                  status: "ready", review_contact_sheet_url: "/media/review-sheet.png",
+                  review_contact_sheet_sample_percentages: [10, 50, 90]
+                }
+              };
+              const holder = document.createElement("div");
+              holder.id = "review-sheet-fixture";
+              holder.innerHTML = renderVideoShot(fixture);
+              document.body.append(holder);
+            }""")
+
+            diagnostics = page.locator("#usage-summary .usage-error-details")
+            expect(diagnostics.locator("summary")).to_contain_text("最近 1 条失败/状态不确定诊断")
+            expect(diagnostics).to_contain_text("HTTP 400")
+            expect(diagnostics).to_contain_text("req-e2e-400")
+            expect(diagnostics).to_contain_text("invalid model")
+            review = page.locator("#review-sheet-fixture .video-review-sheet")
+            expect(review.locator("summary")).to_contain_text("10% · 50% · 90%")
+            expect(review.locator("img")).to_have_attribute("alt", "S99 视频多时点抽帧总览")
             browser.close()
     finally:
         server.should_exit = True
@@ -289,7 +348,7 @@ def test_browser_series_assets_and_episode_setup(tmp_path, monkeypatch):
             page.locator("#series-world-setting").fill("雾港旧仓库每逢大潮都会封闭。")
             page.locator("#series-central-theme").fill("记忆与证词的可信度。")
             page.locator("#series-update-form").locator('button[type="submit"]').click()
-            expect(page.locator("#notice")).to_have_text("系列设定已保存。")
+            expect(page.locator("#notice-text")).to_have_text("系列设定已保存。")
             continuity_form = page.locator("#new-continuity-entry")
             continuity_form.locator('[name="kind"]').select_option("open_thread")
             continuity_form.locator('[name="status"]').select_option("open")
@@ -423,7 +482,7 @@ def test_browser_longform_chapter_editor_and_mobile_layout(tmp_path, monkeypatch
             expect(chapter).to_contain_text("潮汐之后")
             chapter.locator("[data-novel-content]").fill("雨停后，林雾在仓库门边发现了姐姐留下的录音带。")
             chapter.locator("[data-save-novel-chapter]").click()
-            expect(page.locator("#notice")).to_have_text("章节已保存。")
+            expect(page.locator("#notice-text")).to_have_text("章节已保存。")
             chapter = page.locator(".novel-chapter-card").first
             expect(chapter.locator("[data-novel-content]")).to_have_value("雨停后，林雾在仓库门边发现了姐姐留下的录音带。")
             expect(chapter.locator(".section-kicker")).to_contain_text("草稿 · 待确认")
@@ -469,8 +528,8 @@ def test_browser_local_video_render_order_saved_before_assembly(tmp_path, monkey
             )
             page.goto(base, wait_until="networkidle")
             created = page.request.post(f"{base}/api/projects", data={
-                "track": "drama", "business": "雾港调查", "product": "E2E 本地合成顺序",
-                "audience": "悬疑短剧观众", "platform": "竖屏短剧", "style": "克制写实",
+                "track": "marketing", "business": "雾港调查", "product": "E2E 本地合成顺序",
+                "audience": "开发者", "platform": "竖屏品牌片", "style": "克制写实",
                 "duration_seconds": 30,
             })
             assert created.status == 201, created.text()
@@ -484,14 +543,14 @@ def test_browser_local_video_render_order_saved_before_assembly(tmp_path, monkey
             project["updated_at"] = datetime.now(timezone.utc).isoformat()
             project["workflow"]["scenes"].update({
                 "status": "approved",
-                "content": json.dumps({"shots": [{"shot_id": "S01"}, {"shot_id": "S02"}], "edit_plan": {"sequence": ["S02", "S01"]}}, ensure_ascii=False),
+                "content": json.dumps({"shots": [{"shot_id": "S01", "voiceover": "接入多家模型。"}, {"shot_id": "S02", "voiceover": "查看接入方式。"}], "edit_plan": {"sequence": ["S02", "S01"]}}, ensure_ascii=False),
             })
             project["workflow"]["video"] = {
                 "status": "partial",
                 "render_order": ["S02", "S01"],
                 "edit_plan": {"sequence": ["S02", "S01"], "pacing": "测试"},
                 "shots": [
-                    {"shot_id": shot_id, "purpose": f"{shot_id} 测试镜头", "visual_description": "港口雨夜", "duration_seconds": 5, "aspect_ratio": "9:16", "image_prompt": "港口", "video_prompt": "缓慢推进", "asset_ids": [], "image": {"status": "ready", "asset_url": keyframe_url}, "video": {"status": "ready", "asset_url": clip_url}}
+                    {"shot_id": shot_id, "purpose": f"{shot_id} 测试镜头", "visual_description": "港口雨夜", "duration_seconds": 5, "aspect_ratio": "9:16", "image_prompt": "港口", "video_prompt": "缓慢推进", "voiceover": "接入多家模型。" if shot_id == "S01" else "查看接入方式。", "asset_ids": [], "image": {"status": "ready", "asset_url": keyframe_url}, "video": {"status": "ready", "asset_url": clip_url}}
                     for shot_id in ("S01", "S02")
                 ],
             }
@@ -500,6 +559,23 @@ def test_browser_local_video_render_order_saved_before_assembly(tmp_path, monkey
             page.locator(f'.project-link[data-project-id="{project["id"]}"]').click()
             page.locator("#view-toggle").click()
             expect(page.locator(".local-assembly-card")).to_be_visible()
+            expect(page.locator("#auto-finalize-marketing")).to_be_visible()
+            expect(page.locator("#auto-finalize-marketing")).to_be_disabled()
+            expect(page.locator("#auto-finalize-marketing")).to_contain_text("一键生成旁白并合成")
+            duration_note = page.evaluate("""() => {
+                const node = document.createElement("div");
+                node.id = "test-duration-note";
+                node.innerHTML = finalDurationNote({
+                    duration_seconds: 33,
+                    duration_target_seconds: 30,
+                    duration_delta_seconds: 3,
+                    duration_delta_percent: 10,
+                }, { duration_seconds: 30 });
+                document.body.append(node);
+                return node.textContent;
+            }""")
+            assert duration_note == "目标 30.00 秒 / 成片实长 33.00 秒；多 3.00 秒（+10.0%）。"
+            expect(page.locator("#test-duration-note")).to_be_visible()
             contact_sheet = page.locator(".keyframe-contact-sheet")
             expect(contact_sheet.locator("summary")).to_contain_text("2 / 2 张当前可用")
             expect(contact_sheet.locator(".keyframe-contact-grid")).to_be_hidden()
@@ -578,6 +654,9 @@ def test_browser_video_job_controls_and_daily_limit(tmp_path, monkeypatch):
             form.locator('input[name="platform"]').fill("短视频平台")
             form.locator('input[name="duration_seconds"]').fill("30")
             form.locator('input[name="style"]').fill("真实、温暖")
+            form.locator('input[name="marketing_gate_mode"]').evaluate(
+                "(node) => { node.value = 'legacy'; }"
+            )
             form.locator('button[type="submit"]').click()
 
             for next_stage in ("视觉设定", "分镜", "镜头任务", "视频片段"):
@@ -687,7 +766,7 @@ def test_browser_series_copy_quality_revisions_and_compatibility_diagnostics(tmp
             page.evaluate("showCompatibilityStatus({api_contract_version: 1, features: [], video_job_worker_running: false})")
             expect(page.locator("#compatibility-status")).to_contain_text("接口版本不兼容")
             expect(page.locator("#compatibility-status")).to_contain_text("后台工作线程未运行")
-            page.evaluate("showCompatibilityStatus({api_contract_version: 7, features: ['manual_storyboard_canvas', 'series', 'series_transfer', 'story_continuity_ledger', 'quality_checks', 'video_jobs', 'content_revisions', 'production_delivery', 'production_reviews', 'episode_outlines', 'longform_novels', 'shot_asset_links', 'local_video_assembly', 'local_subtitles', 'assembly_presets', 'local_visual_assets', 'story_quality_review', 'scheduled_backups'], video_job_worker_running: true, app_version: '0.2.0', server_started_at: '2025-01-01T00:00:00Z', server_instance_id: 'test-instance', python_version: '3.12.0'})")
+            page.evaluate("showCompatibilityStatus({api_contract_version: 18, features: ['manual_storyboard_canvas', 'series', 'series_transfer', 'story_continuity_ledger', 'quality_checks', 'video_jobs', 'content_revisions', 'production_delivery', 'production_reviews', 'review_revision_plans', 'episode_outlines', 'longform_novels', 'shot_asset_links', 'local_video_assembly', 'local_subtitles', 'assembly_presets', 'local_visual_assets', 'story_quality_review', 'scheduled_backups', 'external_video_native_media', 'reviewed_shot_keyframes', 'brand_kits', 'image_submission_uncertainty', 'video_output_localization_uncertainty', 'image_output_localization_warnings', 'audio_transcription_uncertainty_protection', 'kern_python_sandbox'], video_job_worker_running: true, app_version: '0.2.0', server_started_at: '2025-01-01T00:00:00Z', server_instance_id: 'test-instance', python_version: '3.12.0'})")
             expect(page.locator("#compatibility-status")).to_be_hidden()
 
             created_series = page.request.post(
@@ -744,16 +823,34 @@ def test_browser_series_copy_quality_revisions_and_compatibility_diagnostics(tmp
 
             page.locator("#new-workflow").click()
             form = page.locator("#create-form")
+            expect(form.locator("#marketing-evidence")).to_be_visible()
+            expect(form.locator('[name="audio_mode"]')).to_have_value("voiceover_music")
+            form.locator('[name="track"]').select_option("drama")
+            expect(form.locator("#marketing-evidence")).to_be_hidden()
+            form.locator('[name="track"]').select_option("marketing")
+            expect(form.locator("#marketing-evidence")).to_be_visible()
             form.locator('[name="business"]').fill("帮助咖啡馆提高复购")
             form.locator('[name="product"]').fill(workflow_title)
             form.locator('[name="audience"]').fill("本地咖啡馆经营者")
             form.locator('[name="platform"]').fill("短视频平台")
             form.locator('[name="duration_seconds"]').fill("30")
             form.locator('[name="style"]').fill("真实、温暖")
+            form.locator('[name="product_facts"]').fill("用户已核实：会员工具支持按活动配置积分规则；来源：产品说明页。")
+            form.locator('[name="demo_material"]').fill("可演示后台配置积分规则并在用户端展示积分变化。")
+            form.locator('[name="cta"]').fill("访问官网预约演示")
             form.locator('button[type="submit"]').click()
             page.locator("#generate-stage").click()
+            marketing_project = next(
+                project for project in application.state.workflow.list_projects()
+                if project.get("brief", {}).get("product") == workflow_title
+            )
+            assert marketing_project["brief"]["product_facts"].startswith("用户已核实")
+            assert marketing_project["brief"]["demo_material"].startswith("可演示")
+            assert marketing_project["brief"]["cta"] == "访问官网预约演示"
+            assert marketing_project["brief"]["audio_mode"] == "voiceover_music"
             original = "模拟阶段草稿：咖啡馆会员工具的创作内容。"
             expect(page.locator("#stage-content")).to_have_value(original)
+            expect(page.locator(".brief-strip")).to_contain_text("访问官网预约演示")
             edited = "第二版：主角在雨夜抵达港口，发现一张旧照片；日期待确认，先不补写未核实的事实。"
             page.locator("#stage-content").fill(edited)
             page.locator("#save-content").click()
@@ -855,7 +952,7 @@ def test_browser_project_copy_export_import(tmp_path, monkeypatch):
             expect(page.locator("#confirm-title")).to_have_text("导入为新的项目副本？")
             page.locator("#confirm-accept").click()
             expect(page.locator("#record-detail-title")).to_have_text(f"{project_title}（导入副本）")
-            expect(page.locator("#notice")).to_contain_text("已导入新的项目副本")
+            expect(page.locator("#notice-text")).to_contain_text("已导入新的项目副本")
             imported_projects = [
                 item for item in application.state.workflow.store.list()
                 if item["title"].endswith("（导入副本）")
@@ -921,6 +1018,7 @@ def test_browser_review_submission_history_and_version_navigation(tmp_path, monk
             )
             page.goto(base, wait_until="networkidle")
             page.locator(f'.project-link[data-project-id="{project["id"]}"]').click()
+            expect(page.locator("#chat-form")).to_be_visible()
             page.locator("#view-toggle").click()
 
             review_form = page.locator('[data-review-form][data-review-target-type="script"]')
@@ -933,7 +1031,17 @@ def test_browser_review_submission_history_and_version_navigation(tmp_path, monk
                 review_form.get_by_role("button", name="保存审阅记录").click()
             assert review_response.value.status == 201, review_response.value.text()
             expect(page.locator(".review-history-item")).to_contain_text("开场利益点不够明确")
-            expect(page.locator("#notice")).to_contain_text("审阅记录已保存")
+            expect(page.locator("#notice-text")).to_contain_text("审阅记录已保存")
+            revision_plan = page.locator("[data-review-revision-plan]")
+            expect(revision_plan).to_be_visible()
+            expect(revision_plan.get_by_label("修改要求")).to_have_value("开场利益点不够明确，请突出复购理由。")
+            with page.expect_response(
+                lambda response: response.request.method == "PUT" and response.url.endswith("/revision-plan")
+            ) as plan_response:
+                revision_plan.get_by_role("button", name="确认用于下次生成").click()
+            assert plan_response.value.status == 200, plan_response.value.text()
+            expect(revision_plan.locator('[role="status"]')).to_contain_text("不会自动调用模型")
+            expect(page.locator("#notice-text")).to_contain_text("不会自动调用模型")
 
             updated = application.state.workflow.store.get(project["id"])
             updated["workflow"]["script"]["content"] = "# 第二版脚本\n\n开场：加入明确的会员复购权益。"
@@ -941,8 +1049,12 @@ def test_browser_review_submission_history_and_version_navigation(tmp_path, monk
             application.state.workflow.store.save(updated)
             page.reload(wait_until="networkidle")
             page.locator(f'.project-link[data-project-id="{project["id"]}"]').click()
+            expect(page.locator("#chat-form")).to_be_visible()
             page.locator("#view-toggle").click()
             expect(page.locator(".review-history-item .review-version-badge")).to_have_text("旧版本")
+            stale_plan = page.locator("[data-review-revision-plan]")
+            expect(stale_plan.locator(".review-revision-plan-heading")).to_contain_text("源版本已变化")
+            expect(stale_plan.get_by_role("button", name="确认用于下次生成")).to_be_disabled()
 
             page.locator("#open-records").click()
             card = page.locator("[data-record-card]").filter(has_text=project_title)
@@ -953,6 +1065,132 @@ def test_browser_review_submission_history_and_version_navigation(tmp_path, monk
             expect(jump_button).to_be_visible()
             jump_button.click()
             expect(page.locator("#stage-title")).to_have_text("脚本")
+
+            page.set_viewport_size({"width": 390, "height": 844})
+            dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")
+            assert dimensions["document"] <= dimensions["viewport"] + 1, dimensions
+            assert not external_requests, external_requests
+            assert not page_errors, page_errors
+            assert not http_errors, http_errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_image_studio_requires_acknowledgement_before_uncertain_retry(tmp_path, monkeypatch):
+    class FakeUncertainImageProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def generate_image(self, **_kwargs):
+            self.calls += 1
+            raise ImageSubmissionUncertainError("测试供应商任务状态未知")
+
+    image_provider = FakeUncertainImageProvider()
+    base, server, server_thread, _application = start_isolated_app(
+        tmp_path, monkeypatch, image_provider=image_provider
+    )
+    page_errors: list[str] = []
+    external_requests: list[str] = []
+
+    def guard_route(route):
+        if route.request.url.startswith(base):
+            route.continue_()
+        else:
+            external_requests.append(route.request.url)
+            route.abort()
+
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            context.route("**/*", guard_route)
+            page = context.new_page()
+            page.set_default_timeout(10_000)
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.goto(base, wait_until="networkidle")
+            page.get_by_role("button", name="图片创作").click()
+            page.get_by_role("textbox", name="要生成什么").fill("白色陶瓷咖啡杯放在干净的桌面上")
+            page.get_by_role("button", name="生成图片").click()
+
+            expect(page.locator("#studio-note")).to_contain_text("状态不确定")
+            expect(page.get_by_role("button", name="已核对，不再重试")).to_be_visible()
+            assert image_provider.calls == 1
+
+            page.once("dialog", lambda dialog: dialog.dismiss())
+            page.get_by_role("button", name="生成图片").click()
+            expect(page.locator("#studio-note")).to_contain_text("状态不确定")
+            assert image_provider.calls == 1, "取消确认不得再次触达图片供应商"
+
+            page.once("dialog", lambda dialog: dialog.accept())
+            page.get_by_role("button", name="已核对，不再重试").click()
+            expect(page.locator("#studio-note")).to_contain_text("已记录核对结果")
+            expect(page.get_by_role("button", name="已核对，不再重试")).to_be_hidden()
+            assert image_provider.calls == 1
+
+            page.set_viewport_size({"width": 390, "height": 844})
+            dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")
+            assert dimensions["document"] <= dimensions["viewport"] + 1, dimensions
+            assert not external_requests, external_requests
+            assert not page_errors, page_errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_brand_kit_library_is_keyboard_accessible_and_mobile_safe(tmp_path, monkeypatch):
+    base, server, server_thread, _application = start_isolated_app(tmp_path, monkeypatch)
+    page_errors: list[str] = []
+    http_errors: list[tuple[int, str]] = []
+    external_requests: list[str] = []
+
+    def guard_route(route):
+        if route.request.url.startswith(base):
+            route.continue_()
+        else:
+            external_requests.append(route.request.url)
+            route.abort()
+
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1280, "height": 900})
+            context.route("**/*", guard_route)
+            page = context.new_page()
+            page.set_default_timeout(10_000)
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on(
+                "response",
+                lambda response: http_errors.append((response.status, response.url))
+                if response.status >= 400 else None,
+            )
+            page.goto(base, wait_until="networkidle")
+            page.get_by_role("button", name="品牌资料").click()
+            expect(page.get_by_role("heading", name="品牌资料包", exact=True)).to_be_visible()
+            page.get_by_role("button", name="新建品牌资料").click()
+
+            name = page.get_by_role("textbox", name="品牌名称")
+            expect(name).to_be_focused()
+            name.fill("Demo Brand")
+            page.get_by_role("textbox", name="官网地址").fill("https://example.com")
+            page.get_by_role("textbox", name="产品事实、来源与核验状态").fill(
+                "统一接入示例 API | https://example.com/docs | 已核验"
+            )
+            page.get_by_role("button", name="创建资料包").click()
+            expect(page.locator("#notice-text")).to_contain_text("品牌资料包已创建")
+            detail = page.locator(".brand-kit-detail")
+            expect(detail).to_have_count(1)
+            summary = detail.locator("summary")
+            summary.focus()
+            summary.press("Enter")
+            expect(detail).to_have_attribute("open", "")
+            expect(page.get_by_role("button", name="上传 Demo Brand 官方 Logo")).to_be_disabled()
 
             page.set_viewport_size({"width": 390, "height": 844})
             dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")

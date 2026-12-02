@@ -81,7 +81,9 @@ def test_manual_storyboard_canvas_edit_reorder_autosave_and_mobile_layout(tmp_pa
             page.goto(base, wait_until="networkidle")
             page.locator(f'.project-link[data-project-id="{project["id"]}"]').click()
             page.locator("#view-toggle").click()
-            page.get_by_role("button", name="打开手工分镜画布").click()
+            canvas_button = page.locator("[data-open-storyboard-canvas]")
+            expect(canvas_button).to_be_visible()
+            canvas_button.click()
             expect(page.get_by_role("heading", name="镜头画布")).to_be_visible()
             expect(page.get_by_text("手工制作 · 本地保存 · 不调用模型")).to_be_visible()
 
@@ -149,7 +151,10 @@ def test_manual_storyboard_canvas_edit_reorder_autosave_and_mobile_layout(tmp_pa
             page.set_viewport_size({"width": 390, "height": 844})
             dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")
             assert dimensions["document"] <= dimensions["viewport"] + 1, dimensions
-            expect(page.get_by_role("button", name="返回创作流程")).to_be_visible()
+            expect(page.locator("#view-toggle")).to_be_visible()
+            expect(page.locator("[data-canvas-back]")).to_be_visible()
+            page.locator("[data-canvas-back]").click()
+            expect(page.locator("[data-open-storyboard-canvas]")).to_be_visible()
             assert not external_requests, external_requests
             assert not page_errors, page_errors
             browser.close()

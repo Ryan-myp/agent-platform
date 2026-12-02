@@ -134,6 +134,18 @@ def test_delivery_package_contains_human_readable_artifacts_media_and_verified_m
             payload = archive.read(record["path"])
             assert len(payload) == record["size"]
             assert hashlib.sha256(payload).hexdigest() == record["sha256"]
+        summary = manifest["summary"]
+        assert summary["title"] == project["title"]
+        assert summary["shots"] == [
+            {"shot_id": "S01", "duration_seconds": 6, "quality_warnings": []}
+        ]
+        # 尚未合成成片：规格/字幕状态留空而不是编造
+        assert summary["duration_seconds"] is None
+        assert summary["duration_target_seconds"] is None
+        assert summary["duration_delta_seconds"] is None
+        assert summary["duration_delta_percent"] is None
+        assert summary["subtitles_burned"] is None
+        assert summary["subtitle_warning"] is None
         package_bytes = b"".join(archive.read(name) for name in names)
         assert b"private-job-id" not in package_bytes
         assert b"private-provider-task" not in package_bytes

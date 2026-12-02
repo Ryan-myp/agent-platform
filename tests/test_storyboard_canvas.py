@@ -95,12 +95,12 @@ def test_manual_canvas_rejects_invalid_cards_and_cross_origin_writes(tmp_path):
     )
     assert duplicate_shots.status_code == 422
 
-    too_short = client.put(
+    too_long = client.put(
         url,
-        json={**base, "cards": [_card(duration_seconds=3)]},
+        json={**base, "cards": [_card(duration_seconds=13)]},
         headers=HEADERS,
     )
-    assert too_short.status_code == 422
+    assert too_long.status_code == 422
 
     cross_origin = client.put(
         url,
@@ -110,6 +110,14 @@ def test_manual_canvas_rejects_invalid_cards_and_cross_origin_writes(tmp_path):
     assert cross_origin.status_code == 403
     assert "storyboard_canvas" not in client.get(url.removesuffix("/storyboard-canvas")).json()
 
+    # 1 秒的计划时长现在合法（单次动作拍 / 本机短片片段）
+    one_second = client.put(
+        url,
+        json={**base, "cards": [_card(duration_seconds=1)]},
+        headers=HEADERS,
+    )
+    assert one_second.status_code == 200
+
 
 def test_canvas_record_rejects_boolean_version():
     with pytest.raises(StoryboardCanvasError):
@@ -118,5 +126,5 @@ def test_canvas_record_rejects_boolean_version():
 
 def test_canvas_is_advertised_by_api_contract(tmp_path):
     status = _client(tmp_path).get("/api/system/status").json()
-    assert status["api_contract_version"] == API_CONTRACT_VERSION == 7
+    assert status["api_contract_version"] == API_CONTRACT_VERSION == 18
     assert "manual_storyboard_canvas" in status["features"]

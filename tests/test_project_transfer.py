@@ -15,6 +15,7 @@ from app.config import Settings
 from app.main import create_app
 from app.providers.catalog import ModelCatalog
 from app.providers.media import AssetStore
+from app.services.brand_kits import BrandKitService
 from app.services.project_transfer import ProjectTransferError, ProjectTransferService
 from app.store import ProjectStore
 
@@ -127,6 +128,23 @@ def test_project_bundle_round_trip_remaps_records_and_media_without_resuming_tas
         "decision": "comment", "category": "continuity", "note": "核对人物称谓。",
         "timecode": None, "created_at": _now(),
     })
+    revision_review_id = "review-revision-original"
+    revision_created_at = _now()
+    store.add_project_review({
+        "id": revision_review_id, "project_id": original["id"], "target_type": "script",
+        "target_id": "", "target_label": "脚本", "target_revision": "c" * 64,
+        "decision": "revision_requested", "category": "story", "note": "补足人物动机。",
+        "timecode": None, "created_at": revision_created_at,
+    })
+    original_with_plan = store.get(original["id"])
+    original_with_plan["review_revision_plans"] = [{
+        "id": "revision-plan-original", "source_review_id": revision_review_id,
+        "target_type": "script", "target_id": "", "source_revision": "c" * 64,
+        "status": "queued", "instruction": "补足人物动机，不增加未经核实的事实。",
+        "created_at": revision_created_at, "updated_at": revision_created_at,
+        "applied_at": None, "applied_revision": None,
+    }]
+    store.save(original_with_plan)
 
     service.create_export(original["id"], archive_path)
     with archive_path.open("rb") as package:
@@ -162,10 +180,15 @@ def test_project_bundle_round_trip_remaps_records_and_media_without_resuming_tas
     assert store.get_series(imported["series_id"])["title"].endswith("（导入副本）")
     assert store.list_series_episodes(imported["series_id"])[0]["id"] == imported["id"]
     imported_reviews = store.list_project_reviews(imported["id"])
-    assert len(imported_reviews) == 1
-    assert imported_reviews[0]["id"] != "review-original"
-    assert imported_reviews[0]["project_id"] == imported["id"]
-    assert imported_reviews[0]["note"] == "核对人物称谓。"
+    assert len(imported_reviews) == 2
+    imported_revision_review = next(item for item in imported_reviews if item["decision"] == "revision_requested")
+    assert imported_revision_review["id"] != revision_review_id
+    assert imported_revision_review["project_id"] == imported["id"]
+    assert imported_revision_review["note"] == "补足人物动机。"
+    imported_plan = imported["review_revision_plans"][0]
+    assert imported_plan["id"] != "revision-plan-original"
+    assert imported_plan["source_review_id"] == imported_revision_review["id"]
+    assert imported_plan["status"] == "queued"
     assert store.list_usage_events(project_id=imported["id"]) == []
 
 
@@ -306,3 +329,46 @@ def test_project_transfer_api_is_local_only_and_round_trips(tmp_path):
     assert active_media.headers["x-content-type-options"] == "nosniff"
     assert active_media.headers["content-disposition"] == "attachment"
     assert "sandbox" in active_media.headers["content-security-policy"]
+
+
+def test_project_transfer_preserves_brand_snapshot_and_detaches_missing_kit(tmp_path):
+    source_store = ProjectStore(tmp_path / "source.db")
+    source_assets = AssetStore(tmp_path / "source-media")
+    logo_url = source_assets.save(b"brand logo bytes", ".png")
+    brand_service = BrandKitService(source_store)
+    brand_kit = brand_service.create_brand_kit({
+        "name": "Exported brand",
+        "website_url": "https://example.com",
+        "facts": [],
+    })
+    brand_kit = brand_service.set_logo(brand_kit["id"], {
+        "asset_url": logo_url,
+        "filename": "logo.png",
+        "mime_type": "image/png",
+    })
+    project = _project("marketing-project")
+    project.update({
+        "track": "marketing",
+        "series_id": None,
+        "episode_number": None,
+        "brand_kit_id": brand_kit["id"],
+        "brand_kit_snapshot": brand_service.snapshot(brand_kit),
+    })
+    source_store.save(project)
+    archive = tmp_path / "brand-project.zip"
+    ProjectTransferService(source_store, source_assets).create_export(project["id"], archive)
+
+    target_store = ProjectStore(tmp_path / "target.db")
+    target_assets = AssetStore(tmp_path / "target-media")
+    with archive.open("rb") as package:
+        result = ProjectTransferService(target_store, target_assets).import_bundle(package)
+
+    imported = result["project"]
+    assert imported["brand_kit_id"] is None
+    assert imported["brand_kit_snapshot"]["id"] == brand_kit["id"]
+    assert imported["brand_kit_snapshot"]["name"] == "Exported brand"
+    imported_logo = imported["brand_kit_snapshot"]["logo_asset"]["asset_url"]
+    assert imported_logo != logo_url
+    assert (target_assets.directory / Path(urlsplit(imported_logo).path).name).read_bytes() == b"brand logo bytes"
+    assert target_store.get_brand_kit(brand_kit["id"]) is None
+    assert any("已解除实时关联" in warning for warning in result["warnings"])

@@ -55,6 +55,12 @@ def test_delivery_includes_only_current_assembled_video_and_does_not_map_remote_
         f"https://attacker.example/media/{Path(urlsplit(collision_url).path).name}"
     )
     project["workflow"]["video"]["shots"][0]["video_prompt"] = "镜头提示词"
+    project["workflow"]["narration"] = {
+        "provider": "macos_say",
+        "voice": "Tingting",
+        "shots": {"S01": {"asset_url": shot_media[0], "duration_seconds": 2.0}},
+        "overflow": [],
+    }
     project["workflow"]["video"]["final_video"] = {
         "status": "ready",
         "asset_url": final_url,
@@ -62,6 +68,10 @@ def test_delivery_includes_only_current_assembled_video_and_does_not_map_remote_
         "size_bytes": len(final_bytes),
         "duration_seconds": 6.0,
         "sha256": hashlib.sha256(final_bytes).hexdigest(),
+        "narration_shots": ["S01"],
+        "narration_provider": "macos_say",
+        "narration_overflow": [],
+        "narration_holds": [{"shot_id": "S01", "clip_seconds": 5.0, "narration_seconds": 6.0, "extended_seconds": 1.0}],
     }
     project["workflow"]["video"]["final_video_versions"] = [{"asset_url": old_final_url}]
     store.save(project)
@@ -78,7 +88,21 @@ def test_delivery_includes_only_current_assembled_video_and_does_not_map_remote_
         assert f"media/{collision_key}" not in names
         report = json.loads(archive.read("production-report.json"))
         assert report["final_video"]["included"] is True
+        assert report["final_video"]["duration_seconds"] == 6.0
+        assert report["final_video"]["duration_target_seconds"] == 60.0
+        assert report["final_video"]["duration_delta_seconds"] == -54.0
+        assert report["final_video"]["duration_delta_percent"] == -90.0
+        assert report["final_video"]["narration_shots"] == ["S01"]
+        assert report["final_video"]["narration_provider"] == "macos_say"
+        assert report["final_video"]["narration_holds"][0]["shot_id"] == "S01"
         assert report["final_video_assembled"] is True
+        summary = json.loads(archive.read("manifest.json"))["summary"]
+        assert summary["duration_target_seconds"] == 60.0
+        assert summary["duration_seconds"] == 6.0
+        assert summary["duration_delta_seconds"] == -54.0
+        assert summary["duration_delta_percent"] == -90.0
+        readme = archive.read("README.md").decode("utf-8")
+        assert "目标 60.00 秒 / 实长 6.00 秒 / 差值 -54.00 秒（-90.0%）" in readme
         assert any(item.get("reason") == "remote_url_not_downloaded" for item in report["media"])
 
     (assets.directory / final_key).write_bytes(b"tampered final mp4")

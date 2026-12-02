@@ -15,6 +15,7 @@ from app.services.backup import (
     restore_backup_archive,
     verify_backup_archive,
 )
+from app.services.backup_scheduler import BackupScheduler
 from app.store import ProjectStore
 
 
@@ -169,3 +170,23 @@ def test_restore_rejects_path_traversal_and_never_overwrites_existing_target(tmp
     with pytest.raises(BackupError, match="尚不存在的新目录"):
         restore_backup_archive(existing_archive, target)
     assert sentinel.read_text(encoding="utf-8") == "preserve"
+
+
+def test_scheduler_skips_backup_when_disk_is_below_safety_floor(tmp_path):
+    database_path = tmp_path / "agent-platform.db"
+    store = ProjectStore(database_path)
+    now = _now()
+    store.save({"id": "p1", "created_at": now, "updated_at": now, "workflow": {}})
+    media = tmp_path / "media"
+    media.mkdir()
+    scheduler = BackupScheduler(
+        database_path,
+        media,
+        tmp_path / "backups",
+        disk_usage=lambda _path: type("Disk", (), {"free": 1, "total": 100})(),
+        minimum_free_ratio=0.05,
+    )
+
+    with pytest.raises(BackupError, match="磁盘剩余空间"):
+        scheduler.run_once()
+    assert list((tmp_path / "backups").glob("agent-platform-backup-*.zip")) == []
