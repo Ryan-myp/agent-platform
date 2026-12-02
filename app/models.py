@@ -6,7 +6,7 @@ from pydantic import BaseModel, ConfigDict, Field, StrictBool
 
 
 class ProjectCreate(BaseModel):
-    track: Literal["marketing", "drama"] = "marketing"
+    track: Literal["marketing", "drama", "talking_head"] = "marketing"
     brand_kit_id: str | None = Field(default=None, max_length=64)
     business: str = Field(min_length=1, max_length=300)
     product: str = Field(min_length=1, max_length=300)
@@ -58,6 +58,12 @@ class NarrationGenerateRequest(BaseModel):
     rate: int | None = Field(default=None, ge=90, le=300)
     # 说话人 → 音色：让同一集的旁白与角色台词用不同声音
     voice_map: dict[str, str] | None = Field(default=None)
+
+
+class TalkingHeadRenderRequest(BaseModel):
+    """口播视频生成请求：指定克隆音色，按已确认的分段一次性出片。"""
+
+    voice_id: str = Field(min_length=1, max_length=120)
 
 
 class MarketingFinalizeRequest(AssemblySettingsUpdate):

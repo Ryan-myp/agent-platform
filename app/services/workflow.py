@@ -144,10 +144,15 @@ class WorkflowService:
         brief = {} if mode == "chat" else data
         if mode != "chat" and track == "marketing":
             brief["audio_mode"] = audio_mode
+        default_title = {
+            "drama": "短剧 / 漫剧创作",
+            "talking_head": "AI 口播",
+            "marketing": "营销视频创作",
+        }.get(track, "营销视频创作")
         created = now_iso()
         project = {
             "id": str(uuid4()),
-            "title": ((title or "").strip() or "新对话") if mode == "chat" else data["product"].strip() or ("短剧 / 漫剧创作" if track == "drama" else "营销视频创作"),
+            "title": ((title or "").strip() or "新对话") if mode == "chat" else data["product"].strip() or default_title,
             "mode": mode,
             "track": track,
             "brand_kit_id": brand_kit_id,

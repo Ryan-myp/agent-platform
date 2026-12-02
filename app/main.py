@@ -42,6 +42,7 @@ from app.models import (
     ModelUpdate,
     MarketingFinalizeRequest,
     NarrationGenerateRequest,
+    TalkingHeadRenderRequest,
     NarrationPreviewRequest,
     NovelChapterCreate,
     NovelChapterGenerateRequest,
@@ -113,6 +114,12 @@ from app.services.marketing_audit import MarketingAuditError, MarketingVideoAudi
 from app.services.series_transfer import SeriesTransferService
 from app.services.novels import NovelError, NovelService
 from app.services.video_assembly import VideoAssemblyError, VideoAssemblyService
+from app.services.talking_head import TalkingHeadError, TalkingHeadService
+from app.providers.voice_clone import (
+    VoiceCloneError,
+    VoiceProfileStore,
+    create_voice_clone_provider,
+)
 from app.services.reviews import ReviewError, ReviewService
 from app.services.storyboard_canvas import StoryboardCanvasError, StoryboardCanvasService
 from app.services.product_demo import ProductDemoError, ProductDemoService
@@ -281,6 +288,50 @@ def _write_model_catalog(path: Path, catalog: ModelCatalog) -> None:
         raise
 
 
+def _audio_suffix(filename: str | None) -> str:
+    """从上传文件名推断音频后缀；不允许带路径，未知一律按 .wav。"""
+    suffix = Path(str(filename or "")).suffix.lower()
+    if suffix in {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac"}:
+        return suffix
+    return ".wav"
+
+
+def _voice_clone_params(settings: Settings) -> dict[str, Any]:
+    """从环境变量读取声音克隆配置；未配置就返回空 dict，交由 provider 退本地兜底。"""
+    provider = (os.getenv("VOICE_CLONE_PROVIDER") or "").strip().lower()
+    base_url = (os.getenv("VOICE_CLONE_BASE_URL") or "").strip()
+    api_key = (os.getenv("VOICE_CLONE_API_KEY") or "").strip()
+    if not (provider or (base_url and api_key)):
+        return {}
+    return {
+        "provider": provider or "volcengine",
+        "base_url": base_url,
+        "api_key": api_key,
+        "clone_path": os.getenv("VOICE_CLONE_CLONE_PATH") or "/voice/clone",
+        "tts_path": os.getenv("VOICE_CLONE_TTS_PATH") or "/tts",
+        "voice": os.getenv("VOICE_CLONE_LOCAL_VOICE") or "Meijia",
+    }
+
+
+def _omnihuman_provider(settings: Settings) -> Any | None:
+    """若默认视频模型是 OmniHuman 类适配器且已配置凭据，构建出镜 provider；否则 None。"""
+    profile_id = settings.model_catalog.defaults.get("video")
+    if not profile_id:
+        return None
+    profile = settings.model_catalog.profiles.get(profile_id)
+    if profile is None or profile.adapter != "omnihuman_video":
+        return None
+    api_key = settings.api_key_for(profile)
+    if not api_key:
+        return None
+    try:
+        from app.providers.media import create_video_provider
+
+        return create_video_provider(profile, api_key)
+    except Exception:
+        return None
+
+
 def create_app(
     *,
     database_path: Path | None = None,
@@ -340,6 +391,15 @@ def create_app(
         store, assets, bgm_lookup=bgm.path_for, sfx_lookup=sfx.path_for, sfx_catalog=sfx.list_tracks
     )
     narration = NarrationService(store, assets)
+    # 口播智能体：克隆音色 + 数字人出镜 + 本地兜底渲染
+    voice_profiles = VoiceProfileStore(Path(current_settings.database_path).parent / "voice-profiles")
+    voice_clone_provider = create_voice_clone_provider(_voice_clone_params(current_settings))
+    talking_head = TalkingHeadService(
+        store,
+        assets,
+        voice_clone_provider,
+        video_provider=_omnihuman_provider(current_settings),
+    )
     reviews = ReviewService(store)
     storyboard_canvas = StoryboardCanvasService(store)
     product_demo = ProductDemoService(store, media_path)
@@ -407,6 +467,9 @@ def create_app(
     application.state.novels = novels
     application.state.video_assembly = video_assembly
     application.state.narration = narration
+    application.state.talking_head = talking_head
+    application.state.voice_profiles = voice_profiles
+    application.state.voice_clone_provider = voice_clone_provider
     application.state.bgm = bgm
     application.state.reviews = reviews
     application.state.storyboard_canvas = storyboard_canvas
@@ -1658,6 +1721,61 @@ def create_app(
         rate = payload.rate if payload else None
         voice_map = payload.voice_map if payload else None
         return decorate_project(run(narration.generate, project_id, voice, rate, voice_map))
+
+    # ---------- 口播智能体：音色克隆与数字人出镜 ----------
+
+    @application.get("/api/voice-profiles")
+    def list_voice_profiles() -> dict:
+        profiles = [profile.to_public() for profile in voice_profiles.list()]
+        return {
+            "profiles": profiles,
+            "provider": "simulated" if voice_clone_provider.simulated else "volcengine",
+        }
+
+    @application.post("/api/voice-profiles/clone")
+    async def clone_voice_profile(request: Request, name: str = Form(...),
+                                  file: UploadFile = File(...)) -> dict:
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="声音克隆仅允许从本机工作台发起。")
+        try:
+            sample = await file.read(20 * 1024 * 1024 + 1)
+        finally:
+            await file.close()
+        if len(sample) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="声音样本过大，请控制在 20 MB 以内。")
+        try:
+            profile = voice_clone_provider.clone_voice(
+                sample=sample, name=name, sample_mime=file.content_type or "audio/wav"
+            )
+        except VoiceCloneError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        # 样本只落本机媒体目录，档案里仅记标识
+        profile.sample_asset_url = assets.save(sample, _audio_suffix(file.filename))
+        voice_profiles.save(profile)
+        return profile.to_public()
+
+    @application.delete("/api/voice-profiles/{voice_id}")
+    def delete_voice_profile(voice_id: str, request: Request) -> dict:
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="删除音色档案仅允许从本机工作台发起。")
+        deleted = voice_profiles.delete(voice_id)
+        if not deleted:
+            raise HTTPException(status_code=404, detail="找不到这个音色档案。")
+        return {"deleted": voice_id}
+
+    @application.post("/api/projects/{project_id}/talking-head/render")
+    def render_talking_head(project_id: str, request: Request,
+                            payload: TalkingHeadRenderRequest) -> dict:
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="口播视频生成仅允许从本机工作台发起。")
+        try:
+            result = run(talking_head.render, project_id, payload.voice_id)
+        except TalkingHeadError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        return {**result, "project": decorate_project(run(workflow.get_project, project_id))}
 
     @application.post("/api/projects/{project_id}/shots/{shot_id}/image")
     def generate_shot_image(
