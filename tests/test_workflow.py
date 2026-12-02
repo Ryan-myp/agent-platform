@@ -3451,3 +3451,118 @@ def test_scene_normalization_merges_shots_below_generation_floor(tmp_path):
     shots = saved["workflow"]["scenes"]["shots"]
     assert [shot["duration_seconds"] for shot in shots] == [6]
     assert saved["workflow"]["scenes"]["edit_plan"]["sequence"] == ["S01"]
+
+
+def test_marketing_scenes_gate_requires_real_source_material(tmp_path):
+    """Strict mode must not send an empty brief straight to paid shot prompts."""
+    client = make_client(tmp_path)
+    project = client.post("/api/projects", json={
+        "track": "marketing", "business": "提供 API 服务", "product": "AI 星火",
+        "audience": "开发者", "duration_seconds": 15, "model": "agnes-text",
+        "marketing_gate_mode": "strict",
+    }).json()
+    workflow = client.app.state.workflow
+    stored = workflow.get_project(project["id"])
+    stored["active_stage"] = "scenes"
+    for stage in ("script", "prompt", "storyboard"):
+        stored["workflow"][stage].update({"status": "approved", "content": "已确认"})
+    workflow.store.save(stored)
+
+    response = client.post(f"/api/projects/{project['id']}/generate/scenes", json={})
+    assert response.status_code == 409
+    assert "真实素材" in response.json()["detail"]
+
+
+def test_marketing_scenes_gate_allows_demo_steps_as_source(tmp_path):
+    client = make_client(tmp_path)
+    project = client.post("/api/projects", json={
+        "track": "marketing", "business": "提供 API 服务", "product": "AI 星火",
+        "audience": "开发者", "duration_seconds": 15, "model": "agnes-text",
+        "product_demo_steps": "打开模型广场\n复制 API Key",
+        "marketing_gate_mode": "strict",
+    }).json()
+    workflow = client.app.state.workflow
+    stored = workflow.get_project(project["id"])
+    stored["active_stage"] = "scenes"
+    for stage in ("script", "prompt", "storyboard"):
+        stored["workflow"][stage].update({"status": "approved", "content": "已确认"})
+    workflow.store.save(stored)
+
+    response = client.post(f"/api/projects/{project['id']}/generate/scenes", json={})
+    assert response.status_code == 200
+
+
+def _set_scenes(workflow, project_id, shots):
+    stored = workflow.get_project(project_id)
+    stored["workflow"]["scenes"].update({
+        "status": "ready",
+        "content": json.dumps({
+            "shots": shots,
+            "edit_plan": {"sequence": [s["shot_id"] for s in shots]},
+        }, ensure_ascii=False),
+    })
+    workflow.store.save(stored)
+
+
+def test_marketing_scene_quality_flags_abstract_filler_shots(tmp_path):
+    client = make_client(tmp_path)
+    project = client.post("/api/projects", json={
+        "track": "marketing", "business": "提供 API 服务", "product": "AI 星火",
+        "audience": "开发者", "duration_seconds": 15, "model": "agnes-text",
+    }).json()
+    workflow = client.app.state.workflow
+    _set_scenes(workflow, project["id"], [
+        {
+            "shot_id": "S01", "duration_seconds": 5, "asset_kind": "generated_broll",
+            "purpose": "品牌氛围", "visual_description": "抽象光流与粒子背景",
+            "image_prompt": "深蓝青色抽象光流与漂浮粒子", "video_prompt": "光带缓缓流动",
+        },
+        {
+            "shot_id": "S02", "duration_seconds": 5, "asset_kind": "generated_broll",
+            "purpose": "科技感", "visual_description": "发光球与数据流面板",
+            "image_prompt": "抽象发光球与漂浮数据卡片", "video_prompt": "镜头缓慢推近光球",
+        },
+        {
+            "shot_id": "S03", "duration_seconds": 5, "asset_kind": "brand_card",
+            "purpose": "结尾", "visual_description": "留白卡片背景",
+            "image_prompt": "简洁结束卡背景", "video_prompt": "静态",
+        },
+    ])
+
+    report = client.post(f"/api/projects/{project['id']}/quality/scenes").json()
+    codes = {item["code"] for item in report["findings"]}
+    assert "marketing_abstract_filler_shots" in codes
+    assert "marketing_mostly_abstract_plan" in codes
+
+
+def test_marketing_scene_quality_accepts_concrete_action_shots(tmp_path):
+    client = make_client(tmp_path)
+    project = client.post("/api/projects", json={
+        "track": "marketing", "business": "提供 API 服务", "product": "AI 星火",
+        "audience": "开发者", "duration_seconds": 15, "model": "agnes-text",
+    }).json()
+    workflow = client.app.state.workflow
+    _set_scenes(workflow, project["id"], [
+        {
+            "shot_id": "S01", "duration_seconds": 5, "asset_kind": "product_ui",
+            "purpose": "演示配置", "visual_description": "开发者打开设置页并修改 Base URL",
+            "image_prompt": "真实设置界面", "video_prompt": "点击输入框并修改 Base URL，出现保存成功提示",
+            "action": "修改 Base URL", "entry_state": "设置页默认", "exit_state": "显示保存成功",
+        },
+        {
+            "shot_id": "S02", "duration_seconds": 5, "asset_kind": "product_ui",
+            "purpose": "发起请求", "visual_description": "点击发起请求后出现成功响应",
+            "image_prompt": "真实请求界面", "video_prompt": "点击发起请求按钮，出现 200 成功响应",
+            "action": "发起请求", "entry_state": "配置完成", "exit_state": "显示成功响应",
+        },
+        {
+            "shot_id": "S03", "duration_seconds": 5, "asset_kind": "brand_card",
+            "purpose": "结尾 CTA", "visual_description": "本地排版品牌与 CTA 卡片",
+            "image_prompt": "简洁卡片", "video_prompt": "静态展示",
+        },
+    ])
+
+    report = client.post(f"/api/projects/{project['id']}/quality/scenes").json()
+    codes = {item["code"] for item in report["findings"]}
+    assert "marketing_abstract_filler_shots" not in codes
+    assert "marketing_mostly_abstract_plan" not in codes

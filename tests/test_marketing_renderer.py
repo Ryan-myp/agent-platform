@@ -4,6 +4,7 @@ import pytest
 
 from app.services.marketing_renderer import MarketingRenderError, MarketingRenderer
 from app.services.marketing_audit import MarketingVideoAudit
+from app.services.workflow import WorkflowError, WorkflowService
 
 
 def test_marketing_end_card_uses_brand_snapshot_and_safe_copy(tmp_path: Path):
@@ -29,20 +30,65 @@ def test_marketing_end_card_requires_brand_snapshot(tmp_path: Path):
         renderer.end_card_spec({"brief": {}, "brand_kit_snapshot": None})
 
 
-def test_marketing_concept_copy_keeps_facts_and_cta_short(tmp_path: Path):
+def test_marketing_concept_copy_uses_brief_and_verified_facts(tmp_path: Path):
     renderer = MarketingRenderer(tmp_path, ffmpeg_path=None, runner=None)
     project = {
-        "brief": {"cta": "访问 aixinghuo.net 查看接入方式"},
+        "brief": {
+            "cta": "访问 aixinghuo.net 查看接入方式",
+            "problem": "接入多个模型要反复改配置",
+            "promise": "一个接口接入多家模型",
+        },
         "brand_kit_snapshot": {
             "name": "AI 星火",
             "website_url": "https://aixinghuo.net/",
+            "facts": [
+                {"claim": "一个 API Key · 100+ 模型", "confirmed_by_user": True},
+                {"claim": "速度全球第一", "confirmed_by_user": False},
+            ],
         },
     }
     copy = renderer.concept_copy(project)
+    assert copy["problem"] == "接入多个模型要反复改配置"
+    assert copy["promise"] == "一个接口接入多家模型"
     assert copy["proof"] == "一个 API Key · 100+ 模型"
+    assert "速度全球第一" not in copy["proof"]
     assert copy["brand"] == "AI 星火"
     assert copy["domain"] == "aixinghuo.net"
     assert "视觉方向样片" in copy["disclaimer"]
+
+
+def test_marketing_concept_copy_leaves_missing_inputs_blank(tmp_path: Path):
+    renderer = MarketingRenderer(tmp_path, ffmpeg_path=None, runner=None)
+    project = {
+        "brief": {"cta": "立即体验"},
+        "brand_kit_snapshot": {
+            "name": "示例品牌",
+            "website_url": "https://example.com/",
+            "facts": [],
+        },
+    }
+    copy = renderer.concept_copy(project)
+    assert copy["problem"] == ""
+    assert copy["promise"] == ""
+    assert copy["proof"] == ""
+    assert "待补充" in copy["disclaimer"]
+
+
+def test_legacy_gate_still_blocks_product_ui_without_real_demo():
+    workflow = WorkflowService.__new__(WorkflowService)
+    project = {
+        "track": "marketing",
+        "marketing_gate_mode": "legacy",
+        "brief": {},
+        "brand_kit_snapshot": None,
+        "workflow": {
+            "video": {
+                "shots": [{"shot_id": "S01", "asset_kind": "product_ui"}],
+            }
+        },
+    }
+    with pytest.raises(WorkflowError, match="产品 UI"):
+        workflow._marketing_paid_gate(project)
 
 
 def test_marketing_video_audit_blocks_missing_evidence_and_short_video(tmp_path: Path):
