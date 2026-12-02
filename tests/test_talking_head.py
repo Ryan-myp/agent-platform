@@ -669,3 +669,54 @@ def test_compose_reference_freezes_lower_face_only():
     assert composed[:48] == [[[1.0, 1.0, 1.0]] for _ in range(48)]
     assert composed[48:] == [[[9.0, 9.0, 9.0]] for _ in range(48)]
     assert current[48] == [[1.0, 1.0, 1.0]], "不能就地改坏当前帧"
+
+
+def test_mouth_window_only_covers_lips():
+    """融合窗口必须只覆盖嘴唇周围，鼻子/脸颊/下巴保留底片原帧。
+
+    回归：早期窗口从脸部 42% 一路铺到下巴、横向近全宽，实测 34.5% 的人脸框
+    被 96×96 放大图接管，成片鼻下到下巴整片糊掉（用户反馈「嘴巴都扭曲了」）。
+    """
+    cli = _load_lipsync_cli()
+    width, height = 191, 283
+    values = cli._mouth_window((width, height), (0.60, 0.91, 0.24, 0.76))
+    assert len(values) == height
+    assert all(len(row) == width for row in values)
+
+    # 额头/眼睛/鼻梁完全不动
+    assert max(max(row) for row in values[: int(height * 0.55)]) == 0.0
+    # 左右脸颊外缘完全不动
+    assert max(row[0] for row in values) == 0.0
+    assert max(row[-1] for row in values) == 0.0
+    # 嘴部中心全量接管
+    assert values[int(height * 0.75)][int(width * 0.5)] == pytest.approx(1.0, abs=1e-6)
+    # 下巴外缘不该被接管
+    assert max(values[-1]) == 0.0
+    # 覆盖面积相对旧版 34.5% 显著收紧
+    covered = sum(1 for row in values for value in row if value > 0.5)
+    assert covered / (width * height) < 0.20
+
+
+def test_mouth_window_edges_are_soft():
+    """软边过渡，避免矩形补丁边界；靠边权重低于中心。"""
+    cli = _load_lipsync_cli()
+    width, height = 191, 283
+    values = cli._mouth_window((width, height), (0.60, 0.91, 0.24, 0.76))
+    center = values[int(height * 0.75)][int(width * 0.5)]
+    top_row = int(height * 0.60)
+    assert any(0.0 < value < 1.0 for value in values[top_row])
+    assert 0.0 < values[top_row][int(width * 0.5)] < center
+    assert values[int(height * 0.62)][int(width * 0.26)] < center
+
+
+def test_cli_exposes_mouth_window_controls():
+    """窗口与锐化强度要可调，便于对照旧行为与调参。"""
+    import sys
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "lipsync" / "wav2lip_cli.py"
+    result = subprocess.run(
+        [sys.executable, str(path), "--help"],
+        capture_output=True, text=True, check=True,
+    )
+    for flag in ("--mouth-window", "--blend-start", "--sharpen", "--detect-interval"):
+        assert flag in result.stdout

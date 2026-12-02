@@ -12,6 +12,9 @@
   「嘴不停、没停顿」的跑火车感。这里把参考分支的下半脸固定住，再按语音
   活跃度控制嘴型更新节奏：说话时逐帧跟随，停顿时保持上一帧。用「保持」
   而非「帧间像素平均」很关键，后者会把嘴糊成运动模糊。
+- 融合范围必须只覆盖嘴唇与嘴角。Wav2Lip 输出是 96×96 放大回来的，
+  早期把整个下半脸（鼻子、脸颊、下巴、胡茬，约占人脸框 34%）都换掉，
+  高清纹理全被抹糊，观感就是「嘴巴扭曲」。现在只留一个软边嘴部窗口。
 
 这个脚本只依赖 Wav2Lip 仓库和权重，不 vendoring 其代码（其许可证限非商用）。
 
@@ -102,8 +105,8 @@ def _detect_box(root: Path, image, device: str, *, detector=None, cascade=None):
     return (int(x), int(y), int(x + w), int(y + h)), "haar"
 
 
-def _smooth_box(previous, current, alpha: float = 0.35):
-    """短间隔检测之间做轻度平滑，避免嘴唇补丁因检测框抖动而横跳。"""
+def _smooth_box(previous, current, alpha: float = 0.55):
+    """检测之间做平滑，避免嘴唇补丁横跳；系数偏高才能跟上底片里的点头/前倾。"""
     if previous is None:
         return current
     return tuple(
@@ -129,37 +132,61 @@ def _crop_box(box, shape, pads) -> tuple[int, int, int, int]:
     )
 
 
-def _blend_mask(size: tuple[int, int], feather: float = 0.06, blend_start: float = 0.42):
-    """只把「下半张脸」交给模型结果，上半张脸保留原图。
+def _mouth_window(size: tuple[int, int], window: tuple[float, ...],
+                  edge: float = 0.16) -> list[list[float]]:
+    """纯标准库算出「嘴部软窗口」，不依赖 numpy/cv2，主服务环境可直接单测。
 
-    Wav2Lip 的输入是把 96×96 脸的下半部分涂黑，模型只负责重建嘴部；
-    它输出的上半部分本质上是从参考图复制来的低清版本。若把整块脸都
-    换成模型输出，眼睛、皮肤纹理、发丝会被无谓地降到 96×96 再放大，
-    整张脸就「发软」。因此这里让权重从脸部中线平滑升起，只覆盖嘴和下巴。
+    window = (top, bottom, left, right)，均为相对人脸框的 0-1 比例。
+    用平顶 + smoothstep 软边：中心权重 1，边缘平滑降到 0，四角自然收成圆角，
+    不会出现矩形补丁边界。刻意只覆盖嘴唇与嘴角，鼻子、法令纹、脸颊、下巴和
+    胡茬一律保留底片原帧的高清纹理。
+    """
+    width, height = size
+    top, bottom, left, right = window
+    cy, ry = (top + bottom) / 2.0, max((bottom - top) / 2.0, 1e-6)
+    cx, rx = (left + right) / 2.0, max((right - left) / 2.0, 1e-6)
+    sy, sx = ry * edge, rx * edge
 
-    纵向节奏：额头/眼睛 0 → 中线附近渐变 → 嘴部 1 → 下巴外缘再收一点，
-    避免下边界出现水平硬线。
+    def soft(distance: float, radius: float, soft_edge: float) -> float:
+        if distance <= radius - soft_edge:
+            return 1.0
+        if distance >= radius + soft_edge:
+            return 0.0
+        t = (distance - (radius - soft_edge)) / max(2.0 * soft_edge, 1e-6)
+        return 1.0 - t * t * (3.0 - 2.0 * t)
+
+    rows: list[list[float]] = []
+    for j in range(height):
+        vy = soft(abs(j / max(height - 1, 1) - cy), ry, sy)
+        if vy <= 0.0:
+            rows.append([0.0] * width)
+            continue
+        rows.append([
+            vy * soft(abs(i / max(width - 1, 1) - cx), rx, sx)
+            for i in range(width)
+        ])
+    return rows
+
+
+def _blend_mask(size: tuple[int, int], feather: float = 0.06,
+                window: tuple[float, ...] = (0.60, 0.91, 0.24, 0.76)):
+    """只把「嘴唇周围」交给模型结果，其余全部保留原帧。
+
+    早期版本从脸部 42% 高度一路铺到下巴、横向几乎全宽，实测 34.5% 的人脸框
+    被 96×96 放大图接管——鼻子、脸颊、胡茬全被抹糊，就是「嘴巴扭曲」的根因。
+    Wav2Lip 输出里真正可信的只有嘴，窗口收紧后清晰度与肤色都回到底片。
     """
     import cv2
     import numpy as np
 
-    width, height = size
-    rows = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
-    cols = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
-
-    vertical = np.clip((rows - blend_start) / 0.14, 0.0, 1.0)
-    # 下巴外缘略收，防止裁剪框底边露出接缝
-    vertical *= np.clip((0.97 - rows) / 0.06, 0.0, 1.0)
-    horizontal = np.clip((cols - 0.06) / 0.10, 0.0, 1.0)
-    horizontal *= np.clip((0.94 - cols) / 0.10, 0.0, 1.0)
-
-    mask = (vertical * horizontal).astype(np.float32)
-    kernel = max(3, int(min(width, height) * feather) // 2 * 2 + 1)
-    mask = cv2.GaussianBlur(mask, (kernel, kernel), 0)
-    return mask[..., None]
+    mask = np.asarray(_mouth_window(size, window), dtype=np.float32)
+    kernel = max(3, int(min(size) * feather) // 2 * 2 + 1)
+    # 先按二维模糊再补通道维；OpenCV 对 (H,W,1) 可能把尾维挤掉，
+    # 那样和 (H,W,3) 的 predicted 相乘会直接广播失败。
+    return cv2.GaussianBlur(mask, (kernel, kernel), 0)[..., None]
 
 
-def _sharpen(region, amount: float = 0.45, sigma: float = 1.1):
+def _sharpen(region, amount: float = 0.12, sigma: float = 1.1):
     """补偿 96×96 → 大图放大丢掉的高频，只作用在模型结果区域。"""
     import cv2
 
@@ -389,7 +416,7 @@ def main() -> int:
     parser.add_argument("--checkpoint", required=True, help="wav2lip(_gan).pth 路径")
     parser.add_argument("--face", required=True, help="出镜人像（png/jpg）")
     parser.add_argument("--video", default="", help="可选：半身出镜底片 mp4；保留身体与手势，只驱动嘴部")
-    parser.add_argument("--detect-interval", type=int, default=10,
+    parser.add_argument("--detect-interval", type=int, default=4,
                         help="视频底片每隔多少帧重新检测人脸；0 表示只检测首帧")
     parser.add_argument("--audio", required=True, help="配音 wav（任意采样率，脚本内重采样）")
     parser.add_argument("--out", required=True, help="输出 mp4")
@@ -397,15 +424,17 @@ def main() -> int:
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--pads", type=int, nargs=4, default=[0, 10, 0, 0])
     parser.add_argument("--motion", type=float, default=0.7, help="运镜强度，0 关闭")
-    parser.add_argument("--sharpen", type=float, default=0.45,
-                        help="嘴部锐化强度，补偿 96x96 上采样；0 关闭")
-    parser.add_argument("--blend-start", type=float, default=0.42,
-                        help="模型结果从脸部高度的多少开始接管（0-1）")
+    parser.add_argument("--sharpen", type=float, default=0.12,
+                        help="嘴部锐化强度，补偿 96x96 上采样；0 关闭，过高会在唇边出白边")
+    parser.add_argument("--mouth-window", default="0.60,0.91,0.24,0.76",
+                        help="嘴部融合窗口 top,bottom,left,right（相对人脸框 0-1）")
+    parser.add_argument("--blend-start", type=float, default=None,
+                        help="兼容旧参数：覆盖窗口上沿；优先用 --mouth-window")
     parser.add_argument("--ref-mode", choices=("fixed", "frame"), default="fixed",
                         help="视频底片模式：fixed 固定 ref 下半脸（切断底片口型），frame 为旧行为")
     parser.add_argument("--mouth-deadzone", type=float, default=2.0,
                         help="帧间差小于此值视为无意义微动并保持上一帧；0 关闭")
-    parser.add_argument("--mouth-strength", type=float, default=0.92,
+    parser.add_argument("--mouth-strength", type=float, default=0.82,
                         help="嘴部区域模型结果的混合权重，越高越能盖住底片自带口型")
     parser.add_argument("--silence-gate", type=float, default=0.22,
                         help="静音帧的嘴型更新速率，越小停顿越稳；1 关闭门控")
@@ -420,6 +449,20 @@ def main() -> int:
     parser.add_argument("--device", default="cpu", help="cpu 或 mps")
     parser.add_argument("--ffmpeg", default="", help="留空时自动探测带 libass 的 ffmpeg")
     args = parser.parse_args()
+
+    try:
+        mouth_window = tuple(float(value) for value in args.mouth_window.split(","))
+    except ValueError:
+        return _fail("bad_mouth_window", f"--mouth-window 需要四个小数：{args.mouth_window}")
+    if args.blend_start is not None:
+        mouth_window = (args.blend_start,) + mouth_window[1:]
+    valid = (
+        len(mouth_window) == 4
+        and 0.0 <= mouth_window[0] < mouth_window[1] <= 1.0
+        and 0.0 <= mouth_window[2] < mouth_window[3] <= 1.0
+    )
+    if not valid:
+        return _fail("bad_mouth_window", f"窗口上下/左右边界不合法：{mouth_window}")
 
     root = Path(args.root).expanduser().resolve()
     checkpoint = Path(args.checkpoint).expanduser().resolve()
@@ -630,7 +673,7 @@ def main() -> int:
                 crop_size = (fx2 - fx1, fy2 - fy1)
                 if crop_size not in blend_cache:
                     blend_cache[crop_size] = _blend_mask(
-                        crop_size, blend_start=args.blend_start
+                        crop_size, window=mouth_window
                     )
                 resized = cv2.resize(face_crop, (IMG_SIZE, IMG_SIZE))
                 masked_face = resized.copy()
@@ -732,9 +775,12 @@ def main() -> int:
         "font": args.font or next((p for p in FONT_CANDIDATES if Path(p).is_file()), ""),
         "ref_mode": ref_mode,
         "reference_patch": ref_patch is not None,
+        "mouth_window": list(mouth_window),
         "mouth_deadzone": args.mouth_deadzone,
         "mouth_strength": args.mouth_strength,
+        "sharpen": args.sharpen,
         "silence_gate": args.silence_gate,
+        "detect_interval": args.detect_interval,
         "speech_frames": sum(1 for value in activity if value > 0.5),
     }, ensure_ascii=False))
     return 0
