@@ -7,7 +7,11 @@
 - 原版 `torch.load` 在 torch>=2.6 上默认 `weights_only=True`，旧权重会报错；
 - 原版输出中间文件 + 二次编码，我们直接 raw bgr 管道喂给 ffmpeg，少一次有损；
 - 静图出片必然「呆」，这里叠一层极轻微的手持感运镜（缩放/平移/微旋），
-  幅度控制在像呼吸而不是像幻灯片。
+  幅度控制在像呼吸而不是像幻灯片；
+- 视频底片自带一套与配音无关的口型，若直接喂给模型会和音频驱动叠加成
+  「嘴不停、没停顿」的跑火车感。这里把参考分支的下半脸固定住，再按语音
+  活跃度控制嘴型更新节奏：说话时逐帧跟随，停顿时保持上一帧。用「保持」
+  而非「帧间像素平均」很关键，后者会把嘴糊成运动模糊。
 
 这个脚本只依赖 Wav2Lip 仓库和权重，不 vendoring 其代码（其许可证限非商用）。
 
@@ -266,6 +270,97 @@ def _camera_motion(frame, index: int, total: int, fps: int, strength: float):
     )
 
 
+def _reference_patch(frame, box, pads):
+    """从视频底片首帧取一张固定的 96×96 人脸，作为身份/嘴部纹理参考。
+
+    视频底片是生成模型按「讲解表演」画出来的，人物本身一直在做口型，
+    而且这套口型和我们的配音毫无关系。Wav2Lip 的 ref 分支是完整人脸，
+    若不处理，模型会一边听音频、一边照抄底片的嘴，两套动作叠加就是
+    「嘴像跑火车」。
+
+    刻意用**底片自己的首帧**而不是静态出镜人像：同一个人、同一套光照和
+    色彩，模型输出的嘴部纹理才不会发虚；只做 1px 的轻模糊，避免把首帧
+    那一瞬间的嘴型当成整段的表情模板。
+    """
+    import cv2
+
+    x1, y1, x2, y2 = _crop_box(box, frame.shape, pads)
+    patch = cv2.resize(frame[y1:y2, x1:x2], (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+    patch[IMG_SIZE // 2:] = cv2.GaussianBlur(patch[IMG_SIZE // 2:], (0, 0), 1)
+    return patch
+
+
+def _compose_reference(current, patch, mode: str):
+    """构造 ref 分支：上半脸跟随当前帧（保留光照/姿态），下半脸固定。
+
+    只替换下半脸而不是整张脸，是为了不让静态人像的表情盖住底片的点头、
+    微笑等真实表演；下半脸固定后，模型只能从音频推断嘴型。
+    ``frame`` 是旧行为（ref = 当前帧），保留便于对照与排障。
+    """
+    if mode == "frame":
+        return current
+    if patch is None:
+        # 没有静态人像时把当前帧下半脸强模糊，至少抹掉底片自带的口型细节。
+        import cv2
+
+        fallback = current.copy()
+        lower = fallback[IMG_SIZE // 2:]
+        fallback[IMG_SIZE // 2:] = cv2.GaussianBlur(lower, (0, 0), 6)
+        return fallback
+    composed = current.copy()
+    composed[IMG_SIZE // 2:] = patch[IMG_SIZE // 2:]
+    return composed
+
+
+def _activity_envelope(wav, frame_count: int, fps: int) -> list[float]:
+    """每帧对应 0.2s 音频窗的语音活跃度（0=静音，1=正在说话）。
+
+    Wav2Lip 在英文 LRS2 上训练，遇到中文 TTS 常把静音也渲染成微张嘴，
+    加上字间几乎无停顿，观感就是嘴一直在动。这里用短时能量做归一化，
+    再三点平滑，交给上层当门控：静音时压低帧间更新量，让嘴缓缓收住而不是
+    继续细碎抖动，说话有明确的起止节奏。
+
+    刻意只用标准库：这段逻辑需要在主服务环境里被单测覆盖，
+    而主服务不装 numpy/torch。
+    """
+    import math
+
+    hop = 200  # Wav2Lip mel hop @16k
+    window = MEL_STEP * hop
+    stride = hop * 80.0 / max(fps, 1)
+    rms: list[float] = []
+    for index in range(frame_count):
+        start = int(index * stride)
+        end = min(len(wav), start + window)
+        sample = wav[start:end] if end > start else wav[max(0, len(wav) - 1):]
+        total = 0.0
+        for value in sample:
+            numeric = float(value)
+            total += numeric * numeric
+        rms.append(math.sqrt(total / max(len(sample), 1)))
+    if not rms:
+        return []
+    ordered = sorted(rms)
+    low = ordered[int(0.12 * (len(ordered) - 1))]
+    high = ordered[int(0.88 * (len(ordered) - 1))]
+    span = max(high - low, 1e-8)
+    active = [min(1.0, max(0.0, (value - low) / span)) for value in rms]
+    return [
+        (active[max(i - 1, 0)] + active[i] + active[min(i + 1, len(active) - 1)]) / 3.0
+        for i in range(len(active))
+    ]
+
+
+def _mouth_gate(active: float, silence_gate: float) -> float:
+    """把语音活跃度映射成「这一帧的嘴型更新速率」。
+
+    静音时不是硬切到 0（会有跳变），而是慢慢攒够一次更新，让嘴停得住；
+    ``silence_gate=1`` 等价于关闭门控，回到逐帧更新的旧行为。
+    """
+    clamped = min(1.0, max(0.0, active))
+    return silence_gate + (1.0 - silence_gate) * clamped
+
+
 def _install_librosa_compat() -> None:
     """librosa>=0.10 把 mel() 的参数改成了仅关键字，Wav2Lip 仍按位置传参。
 
@@ -306,6 +401,14 @@ def main() -> int:
                         help="嘴部锐化强度，补偿 96x96 上采样；0 关闭")
     parser.add_argument("--blend-start", type=float, default=0.42,
                         help="模型结果从脸部高度的多少开始接管（0-1）")
+    parser.add_argument("--ref-mode", choices=("fixed", "frame"), default="fixed",
+                        help="视频底片模式：fixed 固定 ref 下半脸（切断底片口型），frame 为旧行为")
+    parser.add_argument("--mouth-deadzone", type=float, default=2.0,
+                        help="帧间差小于此值视为无意义微动并保持上一帧；0 关闭")
+    parser.add_argument("--mouth-strength", type=float, default=0.92,
+                        help="嘴部区域模型结果的混合权重，越高越能盖住底片自带口型")
+    parser.add_argument("--silence-gate", type=float, default=0.22,
+                        help="静音帧的嘴型更新速率，越小停顿越稳；1 关闭门控")
     parser.add_argument("--subtitle", default="",
                         help="该段屏幕文字，用 drawtext 直接烧进画面顶部")
     parser.add_argument("--font", default="", help="字幕字体文件路径")
@@ -388,6 +491,10 @@ def main() -> int:
             capture.release()
         return _fail("no_face", "出镜素材里没检测到正面人脸，建议换一张更清楚的正脸照")
     last_box = tuple(float(value) for value in box[:4])
+    # 视频底片里人物自带的口型与配音无关，必须先把 ref 的下半脸固定住。
+    # 静图模式只有一张脸，沿用旧行为即可，不额外引入一次人脸检测。
+    ref_mode = args.ref_mode if video_path is not None else "frame"
+    ref_patch = _reference_patch(source_frame, last_box, args.pads) if ref_mode == "fixed" else None
     video_state = {"index": 0, "frame": source_frame.copy(), "ended": False}
 
     def read_source_frame(target_index: int):
@@ -445,6 +552,7 @@ def main() -> int:
         index += 1
 
     total_frames = len(mel_chunks)
+    activity = _activity_envelope(wav, total_frames, args.fps)
 
     model = Wav2Lip()
     state = torch.load(str(checkpoint), map_location="cpu")
@@ -505,6 +613,8 @@ def main() -> int:
     render_error = None
     try:
         blend_cache = {}
+        previous_prediction = None
+        update_credit = 0.0
         for offset in range(0, total_frames, args.batch):
             chunk = mel_chunks[offset: offset + args.batch]
             faces = []
@@ -528,7 +638,7 @@ def main() -> int:
                 # 原版在 (B,96,96,3) 批量数组上取 [:, 48:] 命中的是 height 轴；
                 # 单张图上照抄会变成遮右半脸，模型没学过重建那一半，只会吐出糊块。
                 masked_face[IMG_SIZE // 2:, :] = 0
-                faces.append(resized)
+                faces.append(_compose_reference(resized, ref_patch, ref_mode))
                 masked.append(masked_face)
                 frame_meta.append((frame, face_crop, crop_size, fx1, fy1, fx2, fy2))
             audio_batch = torch.FloatTensor(np.array(chunk)).unsqueeze(1).to(device)
@@ -539,14 +649,39 @@ def main() -> int:
                 prediction = model(audio_batch, model_input)
             prediction = prediction.cpu().numpy().transpose(0, 2, 3, 1) * 255
             for local, pred in enumerate(prediction):
+                frame_index = offset + local
                 frame, face_crop, crop_size, fx1, fy1, fx2, fy2 = frame_meta[local]
+                active = (
+                    float(activity[frame_index])
+                    if frame_index < len(activity) else 1.0
+                )
+                # 静音时放慢嘴型更新，让嘴停住；说话时每帧都能跟上音频。
+                gate = _mouth_gate(active, args.silence_gate)
+                update_credit += gate
+                current = pred.astype(np.float32)
+                if previous_prediction is not None:
+                    delta = float(np.mean(np.abs(current - previous_prediction)))
+                    # 关键：用「保持上一帧」而不是「两帧像素平均」制造停顿。
+                    # 帧间平均等于给嘴加运动模糊，实测会把嘴糊成一团；
+                    # 保持原帧既稳住节奏，又完整保留模型输出的锐度。
+                    # 静音时攒够 1.0 才允许换一次嘴型，细碎微动直接忽略。
+                    if update_credit < 1.0 or (
+                        args.mouth_deadzone > 0 and delta < args.mouth_deadzone
+                    ):
+                        current = previous_prediction
+                    else:
+                        update_credit -= 1.0
+                else:
+                    update_credit = 0.0
+                previous_prediction = current
+                # 混合权重恒定：底片自带口型必须始终被模型结果盖住。
                 # 只融下半张脸：上半部分保留当前视频帧的锐度，模型结果先做轻度
                 # unsharp 补偿 96×96 放大丢掉的高频，再按权重融合。
                 predicted = cv2.resize(
-                    pred.astype(np.float32), crop_size, interpolation=cv2.INTER_CUBIC
+                    current, crop_size, interpolation=cv2.INTER_CUBIC
                 )
                 predicted = _sharpen(predicted, amount=args.sharpen)
-                blend = blend_cache[crop_size]
+                blend = blend_cache[crop_size] * args.mouth_strength
                 blended = predicted * blend + face_crop.astype(np.float32) * (1.0 - blend)
                 frame[fy1:fy2, fx1:fx2] = np.clip(blended, 0, 255).astype(np.uint8)
                 if video_path is None:
@@ -595,6 +730,12 @@ def main() -> int:
         "source_fps": round(source_fps, 3) if video_path is not None else None,
         "subtitle_burned": bool(subtitle_expression),
         "font": args.font or next((p for p in FONT_CANDIDATES if Path(p).is_file()), ""),
+        "ref_mode": ref_mode,
+        "reference_patch": ref_patch is not None,
+        "mouth_deadzone": args.mouth_deadzone,
+        "mouth_strength": args.mouth_strength,
+        "silence_gate": args.silence_gate,
+        "speech_frames": sum(1 for value in activity if value > 0.5),
     }, ensure_ascii=False))
     return 0
 

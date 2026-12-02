@@ -603,3 +603,69 @@ def test_render_produces_real_playable_mp4(tmp_path: Path):
     types = {s.get("codec_type") for s in data.get("streams", [])}
     assert "video" in types
     assert "audio" in types
+
+
+# ---------- 唇形节奏控制（CLI 纯标准库逻辑，主服务环境可直接跑） ----------
+
+def _load_lipsync_cli():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "lipsync" / "wav2lip_cli.py"
+    spec = importlib.util.spec_from_file_location("wav2lip_cli_under_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_cli_exposes_rhythm_controls():
+    """节奏控制要有开关，便于对照旧行为与调参。"""
+    import sys
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "lipsync" / "wav2lip_cli.py"
+    result = subprocess.run(
+        [sys.executable, str(path), "--help"],
+        capture_output=True, text=True, check=True,
+    )
+    for flag in ("--ref-mode", "--mouth-deadzone", "--mouth-strength",
+                 "--silence-gate"):
+        assert flag in result.stdout
+
+
+def test_activity_envelope_tracks_silence_and_speech():
+    """前半静音、后半有声时，活跃度必须能区分出停顿，否则门控形同虚设。"""
+    import math
+
+    cli = _load_lipsync_cli()
+    sample_rate = 16000
+    wav = [0.0] * (sample_rate * 4)
+    for i in range(sample_rate * 2, len(wav)):
+        wav[i] = 0.5 * math.sin(2 * math.pi * 220 * i / sample_rate)
+    activity = cli._activity_envelope(wav, 100, 25)
+    assert len(activity) == 100
+    assert max(activity[:30]) < 0.1, "静音段不该被判成说话"
+    assert min(activity[70:]) > 0.9, "有声段必须全量接管"
+    assert all(0.0 <= value <= 1.0 for value in activity)
+
+
+def test_mouth_gate_reduces_weight_only_when_silent():
+    """静音压低模型嘴型权重，说话时保持全量；gate=1 可关闭门控。"""
+    cli = _load_lipsync_cli()
+    assert cli._mouth_gate(0.0, 0.22) == pytest.approx(0.22)
+    assert cli._mouth_gate(1.0, 0.22) == pytest.approx(1.0)
+    assert cli._mouth_gate(0.0, 1.0) == pytest.approx(1.0)
+    assert cli._mouth_gate(-3.0, 0.22) == pytest.approx(0.22)
+    assert cli._mouth_gate(9.0, 0.22) == pytest.approx(1.0)
+
+
+def test_compose_reference_freezes_lower_face_only():
+    """fixed 模式只盖住下半脸，上半脸的点头/表情仍来自视频底片。"""
+    cli = _load_lipsync_cli()
+    current = [[[1.0, 1.0, 1.0]] for _ in range(96)]
+    patch = [[[9.0, 9.0, 9.0]] for _ in range(96)]
+
+    assert cli._compose_reference(current, patch, "frame") is current
+
+    composed = cli._compose_reference(current, patch, "fixed")
+    assert composed[:48] == [[[1.0, 1.0, 1.0]] for _ in range(48)]
+    assert composed[48:] == [[[9.0, 9.0, 9.0]] for _ in range(48)]
+    assert current[48] == [[1.0, 1.0, 1.0]], "不能就地改坏当前帧"
