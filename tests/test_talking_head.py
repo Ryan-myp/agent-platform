@@ -11,7 +11,12 @@ from pathlib import Path
 import pytest
 
 from app.providers.media import AssetStore
-from app.services.talking_head import TalkingHeadError, TalkingHeadService
+from app.services.talking_head import (
+    LipSyncConfig,
+    LocalLipSyncRenderer,
+    TalkingHeadError,
+    TalkingHeadService,
+)
 from app.store import ProjectStore
 
 
@@ -168,6 +173,207 @@ def test_render_with_fake_ffmpeg_runs_full_pipeline(tmp_path: Path):
     # 成片已落盘
     parsed = result["asset_url"].split("/")[-1]
     assert (assets.directory / parsed).is_file()
+
+
+class StubLipSync:
+    """可编排结果的唇形渲染替身，用于验证降级优先级与返回体计数。"""
+
+    def __init__(self, outcomes):
+        # outcomes: ("clip",) 或 ("fail", "原因")
+        self.outcomes = list(outcomes)
+        self.calls = 0
+
+    def render(self, portrait, suffix, audio_path, workdir, index, ffmpeg):
+        self.calls += 1
+        outcome = self.outcomes.pop(0) if self.outcomes else ("fail", "唇形环境未就绪")
+        if outcome[0] == "clip":
+            clip = workdir / f"stub-lip-{index:02d}.mp4"
+            clip.write_bytes(b"FAKE_LIPSYNC_MP4")
+            return clip, None
+        return None, outcome[1] if len(outcome) > 1 else "唇形渲染失败"
+
+
+class StubOmniHuman:
+    ready = True
+
+    def __init__(self):
+        self.calls = 0
+
+    def generate_video(self, project):
+        self.calls += 1
+        return {"asset_url": "https://example.invalid/clip.mp4"}
+
+
+def _fake_runner(cmd, **kwargs):
+    """只伪造产物文件，不真跑 ffmpeg/ffprobe。"""
+    out = str(cmd[-1])
+    if "ffprobe" in str(cmd[0]):
+        return subprocess.CompletedProcess(cmd, 0, stdout="3.0\n", stderr="")
+    if out.endswith(".mp4"):
+        Path(out).write_bytes(b"FAKE_MP4_DATA")
+    return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+
+def _service_with_portrait(tmp_path, **service_kwargs):
+    store = ProjectStore(tmp_path / "db.sqlite")
+    assets = AssetStore(tmp_path / "media")
+    shot_url = assets.save(_png_bytes(), ".png")
+    shots = _shots()
+    shots[0]["image"] = {"status": "ready", "asset_url": shot_url}
+    project = _make_project(store, shots)
+    service = TalkingHeadService(
+        store, assets, FakeVoiceProvider(),
+        ffmpeg_path=shutil.which("ffmpeg") or "/bin/true",
+        runner=_fake_runner, **service_kwargs,
+    )
+    return service, project
+
+
+# ---------- 本地唇形渲染器 ----------
+
+def test_lipsync_renderer_reports_missing_environment(tmp_path: Path):
+    config = LipSyncConfig(
+        python=tmp_path / "nope" / "python",
+        script=tmp_path / "nope" / "cli.py",
+        root=tmp_path / "nope" / "Wav2Lip",
+        checkpoint=tmp_path / "nope" / "gan.pth",
+    )
+    renderer = LocalLipSyncRenderer(config)
+    assert renderer.available is False
+    reason = renderer.missing_reason() or ""
+    assert "python" in reason and "模型权重" in reason
+    clip, note = renderer.render(b"x", ".png", tmp_path, tmp_path, 1, "ffmpeg")
+    assert clip is None and "缺" in (note or "")
+
+
+def test_lipsync_renderer_invokes_cli_with_expected_arguments(tmp_path: Path):
+    config = LipSyncConfig(
+        python=tmp_path / "python", script=tmp_path / "cli.py",
+        root=tmp_path / "Wav2Lip", checkpoint=tmp_path / "gan.pth",
+        size="1080x1920",
+    )
+    for path in (config.python, config.script, config.checkpoint):
+        path.write_bytes(b"x")
+    config.root.mkdir()
+    captured = {}
+
+    def runner(cmd, **kwargs):
+        captured["cmd"] = cmd
+        Path(cmd[cmd.index("--out") + 1]).write_bytes(b"REAL_MP4_BYTES" * 100)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    renderer = LocalLipSyncRenderer(config, runner=runner)
+    audio = tmp_path / "seg.wav"
+    audio.write_bytes(b"RIFF")
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    clip, note = renderer.render(b"PNG_BYTES", ".png", audio, workdir, 2, "/usr/bin/ffmpeg")
+    assert note is None
+    assert clip is not None and clip.is_file()
+    cmd = captured["cmd"]
+    assert cmd[0] == str(config.python) and cmd[1] == str(config.script)
+    assert cmd[cmd.index("--size") + 1] == "1080x1920"
+    assert cmd[cmd.index("--ffmpeg") + 1] == "/usr/bin/ffmpeg"
+    assert (workdir / "portrait.png").read_bytes() == b"PNG_BYTES"
+
+
+@pytest.mark.parametrize("failure", ["nonzero", "empty", "exception"])
+def test_lipsync_renderer_failures_return_note(tmp_path: Path, failure: str):
+    config = LipSyncConfig(
+        python=tmp_path / "python", script=tmp_path / "cli.py",
+        root=tmp_path / "Wav2Lip", checkpoint=tmp_path / "gan.pth",
+    )
+    for path in (config.python, config.script, config.checkpoint):
+        path.write_bytes(b"x")
+    config.root.mkdir()
+
+    def runner(cmd, **kwargs):
+        if failure == "exception":
+            raise subprocess.TimeoutExpired(cmd, 1)
+        if failure == "nonzero":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="CUDA out of memory")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    renderer = LocalLipSyncRenderer(config, runner=runner)
+    clip, note = renderer.render(b"x", ".png", tmp_path / "a.wav", tmp_path, 1, "ffmpeg")
+    assert clip is None
+    assert note and ("失败" in note or "异常" in note)
+
+
+# ---------- 三级降级 ----------
+
+def test_render_prefers_lipsync_over_static_fallback(tmp_path: Path):
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(tmp_path, lipsync=lipsync)
+    result = service.render(project["id"], "vc-1")
+    assert result["lipsync_segments"] == 2
+    assert result["omnihuman_segments"] == 0
+    assert result["lip_sync"] is True
+    assert result["simulated"] is False
+    assert result["lipsync_notes"] == []
+    assert lipsync.calls == 2
+
+
+def test_render_lipsync_partial_failure_degrades_only_that_segment(tmp_path: Path):
+    lipsync = StubLipSync([("clip",), ("fail", "人脸检测失败")])
+    service, project = _service_with_portrait(tmp_path, lipsync=lipsync)
+    result = service.render(project["id"], "vc-1")
+    assert result["lipsync_segments"] == 1
+    assert result["lip_sync"] is False
+    assert result["simulated"] is False   # 有一段真同步，就不能叫「纯兜底」
+    assert len(result["lipsync_notes"]) == 1
+    assert "S02" in result["lipsync_notes"][0]
+    assert "人脸检测失败" in result["lipsync_notes"][0]
+
+
+def test_render_lipsync_total_failure_falls_back_to_static(tmp_path: Path):
+    lipsync = StubLipSync([("fail", "模型权重缺失"), ("fail", "ffmpeg 超时")])
+    service, project = _service_with_portrait(tmp_path, lipsync=lipsync)
+    result = service.render(project["id"], "vc-1")
+    assert result["lipsync_segments"] == 0
+    assert result["lip_sync"] is False
+    assert result["simulated"] is True
+    assert len(result["lipsync_notes"]) == 2
+    assert result["asset_url"].endswith(".mp4")
+
+
+def test_render_omnihuman_takes_priority_over_lipsync(tmp_path: Path):
+    omni = StubOmniHuman()
+    lipsync = StubLipSync([])
+    service, project = _service_with_portrait(
+        tmp_path,
+        video_provider=omni,
+        media_url_resolver=lambda url: f"https://cdn.example/{url.split('/')[-1]}",
+        lipsync=lipsync,
+    )
+    service._download = lambda url, target: target.write_bytes(b"FAKE_REMOTE_MP4")
+    result = service.render(project["id"], "vc-1")
+    assert result["omnihuman_segments"] == 2
+    assert result["lipsync_segments"] == 0
+    assert result["lip_sync"] is True
+    assert result["simulated"] is False
+    assert lipsync.calls == 0
+    assert omni.calls == 2
+
+
+def test_render_records_output_on_project(tmp_path: Path):
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(tmp_path, lipsync=lipsync)
+    result = service.render(project["id"], "vc-1")
+    saved = service.store.get(project["id"])["workflow"]["video"]["talking_head_output"]
+    assert saved["asset_url"] == result["asset_url"]
+    assert saved["lipsync_segments"] == 2
+
+
+def test_lipsync_config_reads_environment(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("LIPSYNC_CACHE_DIR", str(tmp_path / "cache"))
+    monkeypatch.setenv("LIPSYNC_SIZE", "720x1280")
+    monkeypatch.setenv("LIPSYNC_TIMEOUT", "42")
+    config = LipSyncConfig.from_env()
+    assert config.size == "720x1280"
+    assert config.timeout_seconds == 42
+    assert config.root == tmp_path / "cache" / "Wav2Lip"
+    assert config.checkpoint == tmp_path / "cache" / "wav2lip_gan.pth"
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要本机 ffmpeg")
