@@ -10,6 +10,21 @@ import httpx
 from app.providers.catalog import ModelProfile
 
 
+class ProviderHTTPError(RuntimeError):
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int,
+        request_id: str | None = None,
+        diagnostic_detail: str | None = None,
+    ):
+        super().__init__(message)
+        self.provider_status_code = int(status_code)
+        self.provider_request_id = request_id
+        self.diagnostic_detail = diagnostic_detail
+
+
 @dataclass
 class ChatResult:
     text: str = ""
@@ -28,10 +43,25 @@ class TextProvider(Protocol):
 class OpenAICompatibleTextProvider:
     """Chat Completions adapter for Agnes and other OpenAI-compatible endpoints."""
 
+    # 平台自用、不能透传给供应商的参数
+    RESERVED_PARAMS = frozenset({"timeout_seconds"})
+
     def __init__(self, profile: ModelProfile, api_key: str, *, client: httpx.Client | None = None):
         self.profile = profile
         self.api_key = api_key
-        self.client = client or httpx.Client(timeout=httpx.Timeout(90.0, connect=15.0))
+        params = dict(profile.params)
+        try:
+            read_timeout = float(params.get("timeout_seconds", 90.0))
+        except (TypeError, ValueError):
+            read_timeout = 90.0
+        self.client = client or httpx.Client(timeout=httpx.Timeout(read_timeout, connect=15.0))
+
+    def _payload_params(self) -> dict[str, Any]:
+        return {
+            key: value
+            for key, value in dict(self.profile.params).items()
+            if key not in self.RESERVED_PARAMS
+        }
 
     def _request(self, messages: list[dict[str, Any]], tools: list[dict[str, Any]] | None = None) -> ChatResult:
         if not self.api_key:
@@ -39,7 +69,7 @@ class OpenAICompatibleTextProvider:
         payload: dict[str, Any] = {
             "model": self.profile.model_id,
             "messages": messages,
-            **self.profile.params,
+            **self._payload_params(),
         }
         if tools:
             payload["tools"] = tools
@@ -88,11 +118,40 @@ class OpenAICompatibleTextProvider:
         try:
             response.raise_for_status()
         except httpx.HTTPStatusError as exc:
+            detail = ""
             try:
-                detail = exc.response.text[:1000]
-            except httpx.ResponseNotRead:
-                detail = exc.response.read().decode("utf-8", errors="replace")[:1000]
-            raise RuntimeError(f"模型服务返回 HTTP {exc.response.status_code}: {detail}") from exc
+                payload = exc.response.json()
+                if isinstance(payload, dict):
+                    error = payload.get("error")
+                    if isinstance(error, dict):
+                        detail = str(error.get("message") or error.get("type") or error.get("code") or "")
+                    elif isinstance(error, str):
+                        detail = error
+                    else:
+                        detail = str(payload.get("message") or payload.get("detail") or "")
+            except (ValueError, httpx.ResponseNotRead):
+                pass
+            if not detail:
+                try:
+                    detail = exc.response.text
+                except httpx.ResponseNotRead:
+                    detail = exc.response.read().decode("utf-8", errors="replace")
+            detail = detail.strip()[:1000] or "供应商未返回错误详情"
+            request_id = next(
+                (
+                    exc.response.headers.get(name)
+                    for name in ("x-request-id", "request-id", "x-correlation-id", "trace-id")
+                    if exc.response.headers.get(name)
+                ),
+                None,
+            )
+            status_code = exc.response.status_code
+            raise ProviderHTTPError(
+                f"模型服务返回 HTTP {status_code}: {detail}",
+                status_code=status_code,
+                request_id=request_id,
+                diagnostic_detail=detail,
+            ) from exc
 
     def generate(self, *, system: str, user: str) -> str:
         result = self._request([{"role": "system", "content": system}, {"role": "user", "content": user}])

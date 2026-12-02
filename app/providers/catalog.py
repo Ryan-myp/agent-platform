@@ -7,10 +7,12 @@ from pathlib import Path
 from typing import Any
 
 MODALITIES = ("text", "image", "video", "audio")
+LOCAL_VIDEO_ADAPTERS = frozenset({"comfyui_ltx_i2v", "comfyui_wan_i2v"})
+VIDEO_TRANSFORM_ADAPTERS = frozenset({"dashscope_style_transform"})
 SUPPORTED_ADAPTERS = {
     "text": frozenset({"openai_compatible", "anthropic"}),
-    "image": frozenset({"agnes_image", "openai_images"}),
-    "video": frozenset({"agnes_video"}),
+    "image": frozenset({"agnes_image", "openai_images", "dashscope_image"}),
+    "video": frozenset({"agnes_video", "dashscope_async_video", "dashscope_style_transform", "aixinghuo_grok_video"} | LOCAL_VIDEO_ADAPTERS),
     "audio": frozenset({"openai_audio"}),
 }
 _PRIVATE_PARAM_KEYS = frozenset({"api_key", "apikey", "authorization", "access_token", "refresh_token", "secret"})
@@ -62,6 +64,8 @@ class ModelProfile:
         api_keys: dict[str, str],
         model_credentials: dict[str, str] | None = None,
     ) -> bool:
+        if self.adapter in LOCAL_VIDEO_ADAPTERS:
+            return bool(self.base_url)
         credentials = model_credentials or {}
         return bool(credentials.get(self.id) or api_keys.get(self.api_key_env))
 
