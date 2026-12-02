@@ -8,3 +8,8 @@ __pycache__/
 # Local project database, API credentials, and generated media
 data/
 qa/captures/
+
+# Local debugging artifacts (packet captures, temporary files)
+*.pcap
+*.log
+*.tmp
