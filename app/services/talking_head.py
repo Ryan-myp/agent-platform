@@ -2,16 +2,19 @@
 
 整条链路分三步，每一步都可独立重跑：
 1. **分段配音**：读取已确认的逐段口播台词，用克隆音色合成每段音频。
-2. **逐段出镜**：每段用「人像 + 该段音频」生成说话片段。
-   - 有 OmniHuman 凭据且媒体可被供应商访问时，走数字人真实唇形同步；
-   - 否则退到本地渲染：静态人像 + 配音 + 轻微推近 + 字幕，产出**可播放的真实 mp4**。
+2. **逐段出镜**：每段用「人像 + 该段音频」生成说话片段，三条路按优先级降级：
+   - 有 OmniHuman 凭据且媒体可被供应商访问 → 数字人真实出镜（半身、手势都能动）；
+   - 本地 Wav2Lip 环境可用 → 静图补真唇形（嘴对得上音频，身体仍是静图 + 轻微运镜）；
+   - 都不行 → 静图 + 配音 + 推近，仅用于链路验收。
 3. **拼接成片**：按顺序拼接各段，烧入字幕，输出整条视频。
 
 设计取舍：
-- 本地渲染路径不依赖任何第三方账号，保证「没有火山 Key 也能看到成片」，用于验收链路；
-  但它不是真唇形同步，结果里会显式标注 ``lip_sync=False`` 且 ``simulated=True``。
+- 只有 OmniHuman 会连人带动；本地唇形是「脸活、身体不动」，
+  结果里用 ``omnihuman_segments`` / ``lipsync_segments`` 分开计数，
+  上层能准确判断这条片子是哪种质量档。
 - 真实数字人路径需要供应商能访问到人像与音频的公网地址；本机 ``/media/...`` 供应商取不到，
   因此需配置可公网访问的媒体地址解析器（``media_url_resolver``），否则明确跳过并降级。
+- 本地唇形失败不抛错，只记录 ``lipsync_notes`` 后降级——一段渲染失败不该毁掉整条片子。
 """
 
 from __future__ import annotations
@@ -44,6 +47,102 @@ class Segment:
     screen_text: str
 
 
+@dataclass
+class LipSyncConfig:
+    """本地唇形同步的运行参数。
+
+    重依赖（torch 等）装在独立 venv 里，本服务只通过子进程调用，
+    因此没装环境时这条路径自然不可用，不影响主进程依赖。
+    """
+
+    python: Path
+    script: Path
+    root: Path
+    checkpoint: Path
+    size: str = "1080x1920"
+    timeout_seconds: int = 1800
+
+    @classmethod
+    def from_env(cls) -> "LipSyncConfig":
+        import os
+
+        project_root = Path(__file__).resolve().parents[2]
+        cache = Path(os.getenv("LIPSYNC_CACHE_DIR") or (Path.home() / ".cache" / "lipsync"))
+        return cls(
+            python=Path(os.getenv("LIPSYNC_PYTHON") or project_root / ".venv-lipsync" / "bin" / "python"),
+            script=Path(os.getenv("LIPSYNC_SCRIPT") or project_root / "tools" / "lipsync" / "wav2lip_cli.py"),
+            root=Path(os.getenv("LIPSYNC_ROOT") or cache / "Wav2Lip"),
+            checkpoint=Path(os.getenv("LIPSYNC_CHECKPOINT") or cache / "wav2lip_gan.pth"),
+            size=os.getenv("LIPSYNC_SIZE") or "1080x1920",
+            timeout_seconds=int(os.getenv("LIPSYNC_TIMEOUT") or 1800),
+        )
+
+
+class LocalLipSyncRenderer:
+    """静图 + 音频 → 真唇形视频，走独立的 Wav2Lip 环境。
+
+    为什么要独立环境：torch 会带来 numpy/opencv 版本约束，
+    装进主进程 venv 会污染 API 服务的依赖树，也会让镜像变大几十倍。
+    """
+
+    def __init__(self, config: LipSyncConfig, runner: Callable[..., subprocess.CompletedProcess] = subprocess.run):
+        self.config = config
+        self.runner = runner
+
+    def missing_reason(self) -> str | None:
+        missing = [
+            label
+            for label, path in (
+                ("python", self.config.python),
+                ("脚本", self.config.script),
+                ("Wav2Lip 仓库", self.config.root),
+                ("模型权重", self.config.checkpoint),
+            )
+            if not path.exists()
+        ]
+        if not missing:
+            return None
+        return "本地唇形环境缺：" + "、".join(missing)
+
+    @property
+    def available(self) -> bool:
+        return self.missing_reason() is None
+
+    def render(
+        self, portrait: bytes, portrait_suffix: str, audio_path: Path,
+        workdir: Path, index: int, ffmpeg: str,
+    ) -> tuple[Path | None, str | None]:
+        """渲染一段；失败返回 (None, 原因)，由调用方降级，不中断整条链路。"""
+        if not self.available:
+            return None, self.missing_reason()
+        portrait_path = workdir / f"portrait{portrait_suffix or '.png'}"
+        if not portrait_path.exists():
+            portrait_path.write_bytes(portrait)
+        clip = workdir / f"lipsync-{index:02d}.mp4"
+        cmd = [
+            str(self.config.python), str(self.config.script),
+            "--root", str(self.config.root),
+            "--checkpoint", str(self.config.checkpoint),
+            "--face", str(portrait_path),
+            "--audio", str(audio_path),
+            "--out", str(clip),
+            "--ffmpeg", ffmpeg,
+            "--size", self.config.size,
+        ]
+        try:
+            completed = self.runner(
+                cmd, capture_output=True, text=True,
+                timeout=self.config.timeout_seconds, check=False,
+            )
+        except (subprocess.SubprocessError, OSError) as exc:
+            return None, f"本地唇形渲染异常：{exc}"
+        if completed.returncode != 0 or not clip.exists() or clip.stat().st_size == 0:
+            detail = (completed.stdout or completed.stderr or "").strip().splitlines()
+            return None, f"本地唇形渲染失败：{detail[-1] if detail else '无输出'}"
+        return clip, None
+
+
+
 class TalkingHeadService:
     """口播视频编排服务。"""
 
@@ -58,6 +157,7 @@ class TalkingHeadService:
         *,
         video_provider: Any | None = None,
         media_url_resolver: Callable[[str], str | None] | None = None,
+        lipsync: LocalLipSyncRenderer | None = None,
         ffmpeg_path: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
     ):
@@ -66,6 +166,7 @@ class TalkingHeadService:
         self.voice_provider = voice_provider
         self.video_provider = video_provider
         self.resolve_media_url = media_url_resolver
+        self.lipsync = lipsync
         self.ffmpeg_path = ffmpeg_path
         self.runner = runner
 
@@ -302,6 +403,8 @@ class TalkingHeadService:
 
         clips: list[Path] = []
         used_omnihuman = 0
+        used_lipsync = 0
+        lipsync_notes: list[str] = []
         with tempfile.TemporaryDirectory(prefix="talking-head-") as tmp:
             workdir = Path(tmp)
             for index, segment in enumerate(segments, start=1):
@@ -320,13 +423,26 @@ class TalkingHeadService:
                     local = workdir / f"remote-{index:02d}.mp4"
                     self._download(remote_url, local)
                     clips.append(local)
-                else:
-                    clips.append(
-                        self._render_segment_clip(
-                            portrait, portrait_suffix, audio_path, duration,
-                            segment.screen_text, workdir, index,
-                        )
+                    continue
+
+                # 没有数字人凭据时，先试本地唇形同步；失败再退静图推近。
+                lip_clip, note = (None, None)
+                if self.lipsync is not None:
+                    lip_clip, note = self.lipsync.render(
+                        portrait, portrait_suffix, audio_path, workdir, index, self._find_ffmpeg()
                     )
+                if lip_clip is not None:
+                    used_lipsync += 1
+                    clips.append(lip_clip)
+                    continue
+                if note:
+                    lipsync_notes.append(f"第 {segment.shot_id} 段：{note}")
+                clips.append(
+                    self._render_segment_clip(
+                        portrait, portrait_suffix, audio_path, duration,
+                        segment.screen_text, workdir, index,
+                    )
+                )
 
             final = workdir / "final.mp4"
             self._concat(clips, final, workdir)
@@ -335,9 +451,11 @@ class TalkingHeadService:
         result = {
             "asset_url": asset_url,
             "segment_count": len(segments),
-            "lip_sync": used_omnihuman == len(segments),
-            "simulated": used_omnihuman == 0,
+            "lip_sync": used_omnihuman + used_lipsync == len(segments),
+            "simulated": used_omnihuman + used_lipsync == 0,
             "omnihuman_segments": used_omnihuman,
+            "lipsync_segments": used_lipsync,
+            "lipsync_notes": lipsync_notes[:5],
             "voice_id": voice_id,
             "narration_seconds": narration["total_seconds"],
         }

@@ -114,7 +114,12 @@ from app.services.marketing_audit import MarketingAuditError, MarketingVideoAudi
 from app.services.series_transfer import SeriesTransferService
 from app.services.novels import NovelError, NovelService
 from app.services.video_assembly import VideoAssemblyError, VideoAssemblyService
-from app.services.talking_head import TalkingHeadError, TalkingHeadService
+from app.services.talking_head import (
+    LipSyncConfig,
+    LocalLipSyncRenderer,
+    TalkingHeadError,
+    TalkingHeadService,
+)
 from app.providers.voice_clone import (
     VoiceCloneError,
     VoiceProfileStore,
@@ -399,6 +404,7 @@ def create_app(
         assets,
         voice_clone_provider,
         video_provider=_omnihuman_provider(current_settings),
+        lipsync=LocalLipSyncRenderer(LipSyncConfig.from_env()),
     )
     reviews = ReviewService(store)
     storyboard_canvas = StoryboardCanvasService(store)
