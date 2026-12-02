@@ -2,7 +2,7 @@
   "defaults": {
     "text": "agnes-text",
     "image": "agnes-image",
-    "video": "agnes-video",
+    "video": "aixinghuo-grok-video-3",
     "audio": "openai-audio-tts"
   },
   "models": [
@@ -72,6 +72,41 @@
       }
     },
     {
+      "id": "video-style-transform",
+      "name": "阿里云 MaaS 视频风格转换",
+      "modality": "video",
+      "adapter": "dashscope_style_transform",
+      "model_id": "video-style-transform",
+      "base_url": "https://llm-9img2qy6rlr3n214.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "VIDEO_STYLE_TRANSFORM_API_KEY",
+      "params": {
+        "style_prompt": "国风水墨电影质感，青灰冷色调，毛笔笔触晕染，保持人物动作与镜头运动不变",
+        "timeout_seconds": 1800,
+        "poll_interval_seconds": 10
+      }
+    },
+    {
+      "id": "wan30-video",
+      "name": "阿里云 MaaS Wan 3.0 Video",
+      "modality": "video",
+      "adapter": "dashscope_async_video",
+      "model_id": "wan3.0-video",
+      "base_url": "https://llm-9img2qy6rlr3n214.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "WAN30_VIDEO_API_KEY",
+      "params": {
+        "durations": [
+          5,
+          10
+        ],
+        "duration": 5,
+        "resolution": "1080P",
+        "ratio": "9:16",
+        "supports_reference_image": false,
+        "timeout_seconds": 900,
+        "poll_interval_seconds": 5
+      }
+    },
+    {
       "id": "agnes-video",
       "name": "Agnes Video 2.5 Flash",
       "modality": "video",
@@ -111,6 +146,93 @@
       "api_key_env": "OPENAI_API_KEY",
       "params": {
         "operation": "transcription"
+      }
+    },
+    {
+      "id": "bailian-text",
+      "name": "百炼 Qwen3.8-Max",
+      "modality": "text",
+      "adapter": "openai_compatible",
+      "model_id": "qwen3.8-max",
+      "base_url": "https://llm-9img2qy6rlr3n214.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "BAILIAN_API_KEY",
+      "params": {
+        "temperature": 0.7,
+        "timeout_seconds": 300
+      }
+    },
+    {
+      "id": "bailian-image",
+      "name": "百炼 Qwen-Image 3.0",
+      "modality": "image",
+      "adapter": "dashscope_image",
+      "model_id": "qwen-image-3.0",
+      "base_url": "https://llm-9img2qy6rlr3n214.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+      "api_key_env": "BAILIAN_API_KEY",
+      "params": {
+        "prompt_extend": false,
+        "watermark": false,
+        "timeout_seconds": 300
+      }
+    },
+    {
+      "id": "aixinghuo-grok-video-3",
+      "name": "Grok Imagine Video H（AI星火 · 经济）",
+      "modality": "video",
+      "adapter": "aixinghuo_grok_video",
+      "model_id": "grok-imagine-video-H",
+      "base_url": "https://aixinghuo.net/v1",
+      "api_key_env": "AIXINGHUO_API_KEY",
+      "params": {
+        "resolution": "720p",
+        "supports_reference_image": true,
+        "native_audio": true,
+        "native_subtitles": true,
+        "billing_group": "grok-video-saver",
+        "unit_price_cny_per_second": 0.56,
+        "min_duration_seconds": 5,
+        "timeout_seconds": 900,
+        "poll_interval_seconds": 6
+      }
+    },
+    {
+      "id": "aixinghuo-grok-video-3-t",
+      "name": "Grok Imagine Video T（AI星火 · 特惠）",
+      "modality": "video",
+      "adapter": "aixinghuo_grok_video",
+      "model_id": "grok-imagine-video-T",
+      "base_url": "https://aixinghuo.net/v1",
+      "api_key_env": "AIXINGHUO_API_KEY",
+      "params": {
+        "resolution": "720p",
+        "supports_reference_image": true,
+        "native_audio": true,
+        "native_subtitles": true,
+        "billing_group": "grok-video-special-offer",
+        "unit_price_cny_per_second": 0.08,
+        "min_duration_seconds": 5,
+        "timeout_seconds": 900,
+        "poll_interval_seconds": 6
+      }
+    },
+    {
+      "id": "aixinghuo-grok-video-3-office",
+      "name": "Grok Imagine Video 1.5（AI星火 · 旗舰）",
+      "modality": "video",
+      "adapter": "aixinghuo_grok_video",
+      "model_id": "grok-imagine-video-1.5",
+      "base_url": "https://aixinghuo.net/v1",
+      "api_key_env": "AIXINGHUO_API_KEY",
+      "params": {
+        "resolution": "720p",
+        "supports_reference_image": true,
+        "native_audio": true,
+        "native_subtitles": true,
+        "billing_group": "grok-video-office",
+        "unit_price_cny_per_second": 0.9,
+        "min_duration_seconds": 5,
+        "timeout_seconds": 900,
+        "poll_interval_seconds": 6
       }
     }
   ]
