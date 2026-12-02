@@ -45,14 +45,50 @@ class MarketingRenderer:
         }
 
     def concept_copy(self, project: dict[str, Any]) -> dict[str, Any]:
-        """Short on-brand copy rendered locally; no model-generated glyphs."""
+        """Short on-brand copy rendered locally; no model-generated glyphs.
+
+        All persuasive lines come from the project's own brief and verified
+        facts. Nothing brand- or product-specific is hardcoded, and missing
+        inputs stay explicitly blank instead of being invented.
+        """
         spec = self.end_card_spec(project)
+        brief = project.get("brief") if isinstance(project.get("brief"), dict) else {}
+
+        def first_line(value: Any, limit: int) -> str:
+            text = str(value or "").strip().splitlines()
+            return (text[0] if text else "")[:limit]
+
+        problem = first_line(brief.get("problem") or brief.get("pain_point"), 60)
+        promise = first_line(brief.get("promise") or brief.get("value_prop"), 60)
+
+        snapshot = project.get("brand_kit_snapshot")
+        facts = snapshot.get("facts", []) if isinstance(snapshot, dict) else []
+        verified = [
+            str(fact.get("claim") or "").strip()
+            for fact in facts
+            if isinstance(fact, dict)
+            and fact.get("confirmed_by_user")
+            and str(fact.get("claim") or "").strip()
+        ]
+        proof = verified[0][:60] if verified else ""
+
+        missing: list[str] = []
+        if not problem:
+            missing.append("开场问题")
+        if not promise:
+            missing.append("价值主张")
+        if not proof:
+            missing.append("已核实事实")
+        disclaimer = "视觉方向样片 · 非供应商成片 · 不可直接发布"
+        if missing:
+            disclaimer += "；待补充：" + "、".join(missing)
+
         return {
             "brand": spec["brand"],
             "domain": spec["domain"],
             "cta": spec["cta"],
-            "problem": "多模型接入，不该从五套配置开始。",
-            "promise": "统一 API，少一点配置，多一点创造。",
-            "proof": "一个 API Key · 100+ 模型",
-            "disclaimer": "视觉方向样片 · 事实来源 aixinghuo.net",
+            "problem": problem,
+            "promise": promise,
+            "proof": proof,
+            "disclaimer": disclaimer,
         }

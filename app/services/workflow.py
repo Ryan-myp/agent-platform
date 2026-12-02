@@ -178,20 +178,25 @@ class WorkflowService:
         return self.store.save(project)
 
     def _marketing_paid_gate(self, project: dict) -> None:
-        """Block paid shot/video generation until the campaign has launch-critical inputs."""
-        if (
-            project.get("track") != "marketing"
-            or project.get("marketing_gate_mode", "strict") != "strict"
-        ):
+        """Block paid shot/video generation until the campaign has launch-critical inputs.
+
+        ``legacy`` mode relaxes brief-completeness requirements for old projects,
+        but never relaxes the product-evidence rule: a shot claiming to show a
+        real product UI must have a registered demo, otherwise the model would
+        be asked to fabricate a product interface.
+        """
+        if project.get("track") != "marketing":
             return
-        readiness = MarketingReadinessService.readiness(project)
-        if readiness.get("blocking"):
-            raise WorkflowError(
-                "品牌推广项目尚未满足开工条件："
-                + "、".join(readiness["blocking"])
-                + "。请先补齐品牌资料包与已核实事实；本次未调用供应商。",
-                409,
-            )
+        gate_mode = str(project.get("marketing_gate_mode", "strict"))
+        if gate_mode == "strict":
+            readiness = MarketingReadinessService.readiness(project)
+            if readiness.get("blocking"):
+                raise WorkflowError(
+                    "品牌推广项目尚未满足开工条件："
+                    + "、".join(readiness["blocking"])
+                    + "。请先补齐品牌资料包与已核实事实；本次未调用供应商。",
+                    409,
+                )
         product_ui_shots = [
             shot for shot in ((project.get("workflow") or {}).get("video") or {}).get("shots", [])
             if str(shot.get("asset_kind") or "") == "product_ui"
@@ -200,6 +205,49 @@ class WorkflowService:
             raise WorkflowError(
                 "镜头任务包含真实产品 UI，但还没有登记产品演示序列。"
                 "请先上传真实操作录屏并在产品演示中标记步骤；本次未调用生成模型。",
+                409,
+            )
+
+    def _marketing_generation_gate(self, project: dict, stage: str) -> None:
+        """Require launch-critical inputs before generating marketing drafts.
+
+        The paid-generation gate alone is too late: by the time a user reaches
+        shot generation, an empty brief has already produced slogan-only scripts
+        and abstract-light storyboards. In strict mode we require the minimum
+        evidence inputs up front and tell the user exactly what to fill in.
+        ``legacy`` keeps old projects generative, but quality checks still flag
+        the resulting gaps.
+        """
+        # Only gate the stage that produces prompts sent to paid media models.
+        # Script/storyboard are drafts users need in order to organize an
+        # under-specified brief; blocking them prevents the very iteration that
+        # surfaces missing facts.
+        if (
+            project.get("track") != "marketing"
+            or str(project.get("marketing_gate_mode", "strict")) != "strict"
+            or stage != "scenes"
+        ):
+            return
+        snapshot = project.get("brand_kit_snapshot")
+        verified = [
+            fact for fact in (snapshot.get("facts", []) if isinstance(snapshot, dict) else [])
+            if isinstance(fact, dict)
+            and fact.get("confirmed_by_user")
+            and str(fact.get("claim") or "").strip()
+        ]
+        brief = project.get("brief") if isinstance(project.get("brief"), dict) else {}
+        has_facts = bool(verified) or bool(str(brief.get("product_facts") or "").strip())
+        has_demo = bool(
+            str(brief.get("demo_material") or "").strip()
+            or str(brief.get("product_demo_steps") or "").strip()
+            or (project.get("workflow") or {}).get("product_demo")
+        )
+        if not has_facts and not has_demo:
+            raise WorkflowError(
+                "无法生成“镜头任务”：strict 模式要求至少提供一类真实素材——"
+                "已核实产品事实（附来源并在品牌资料中标记为已核验）"
+                "或可展示的产品演示素材 / 真实操作录屏。"
+                "两者都缺失时只能生成空洞口号和抽象光流，本次未调用模型。",
                 409,
             )
 
@@ -998,6 +1046,7 @@ class WorkflowService:
                 "请回退到最早的阻塞步骤，补充真实项目 brief 或编辑草稿后重新确认；本次未调用模型。",
                 409,
             )
+        self._marketing_generation_gate(project, stage)
         revision_plan_save_token = str(project.get("updated_at") or "")
         revision_plans: list[dict] = []
         if stage in {"script", "storyboard"}:
@@ -1233,6 +1282,8 @@ class WorkflowService:
                 "对于 product_ui / 证据镜头，必须使用 brief 中提供的真实官网页面、真实界面或真实操作步骤；"
                 "image_prompt / video_prompt 只能描述可拍摄或可录屏的真实产品画面，不能把桌面、键盘、手部等 B-roll 伪装成产品证据。"
                 "generated_broll 只用于氛围、人物或设备补镜，应与 product_ui 明确分开。"
+                "严禁把抽象光流、粒子、发光球、漂浮面板、通用科技背景或慢镜头推近当作信息镜头；这类画面最多作为单个转场或背景，不得连续出现在两个以上镜头。"
+                "每一镜的 visual_description 与 video_prompt 必须写出可见的主体动作和状态变化（谁/什么从哪里变成什么、出现什么新结果），不得用「展示」「呈现」「体现」「氛围」等抽象动词代替具体动作。"
                 "如果 brief 提供 product_demo_steps，product_ui 镜头必须写清每次交互的起点、动作、终态"
                 "（例如选择模型、修改 base URL、发起请求、出现成功响应），不能只写“展示官网页面”。"
                 "如果视频模型支持原生声音和字幕，台词 / 旁白写入 dialogue / voiceover，画面文字写入 screen_text，"

@@ -28,6 +28,14 @@ INSTRUCTIONS = {
     "prompt": "整理可复用的项目视觉设定（visual bible），包括产品外观与不可变事实、角色/服装、场景、道具、色彩与光线、镜头质感、画幅及禁止项。描述可被逐镜提示词引用的连续性锚点；不确定的外观细节需标记待确认，不得臆造品牌标识、产品功能或真实证据。",
     "storyboard": "将已确认脚本拆成逐镜分镜。每镜给出稳定镜头编号、1–12 秒整数计划时长（常规叙事取 4–12 秒，单次动作拍可短到 1 秒）、信息任务 / 本镜新增信息、景别 / 机位、可拍摄的主体动作、口播、屏幕文字、转场、视觉连续性约束。分镜要覆盖脚本不同信息点；相邻镜头必须在信息、动作、景别或演示阶段上有可见变化，不能只换抽象背景或重复产品口号。brief 提供实际界面 / 流程 / 素材时优先展示；没有素材则不得捏造 UI。镜头数量和时长要接近 brief 目标；超过视频模型单次上限的部分要显式拆成多个镜头任务，不要假设会自动拼接。",
     "scenes": "根据已确认分镜和视觉设定，为每镜生成可独立调用图像/视频模型的任务，并生成 AI 剪辑方案。只输出一个 JSON 对象，不要 Markdown 代码围栏或额外说明。结构：{\"shots\":[{\"shot_id\":\"S01\",\"duration_seconds\":5,\"aspect_ratio\":\"9:16\",\"purpose\":\"\",\"asset_kind\":\"generated_broll|product_ui|brand_card\",\"source_note\":\"\",\"visual_description\":\"\",\"action\":\"\",\"entry_state\":\"\",\"exit_state\":\"\",\"handoff\":\"\",\"voiceover\":\"\",\"screen_text\":\"\",\"transition\":\"\",\"continuity\":\"\",\"image_prompt\":\"中文图片提示词\",\"video_prompt\":\"中文视频动作提示词\",\"negative_prompt\":\"中文排除项\"}],\"edit_plan\":{\"sequence\":[\"S01\"],\"pacing\":\"\",\"transitions\":\"\",\"music_direction\":\"\",\"sound_design\":\"\",\"subtitle_direction\":\"\",\"notes\":\"\"}}。品牌推广镜头按职责分三层：product_ui 必须使用 brief 提供的真实官网/界面/操作录屏，不得用生成画面冒充；generated_broll 只负责氛围、人物或设备补镜，不能承担产品证据；brand_card 用于品牌名、Logo 与 CTA。每个镜头 duration_seconds 必须为 1–12 的整数计划时长；image_prompt、video_prompt 和 negative_prompt 均使用中文并具体可执行，可保留必要的专名、型号、数值与画幅符号；screen_text 只能写画面上真要显示的字面文本（例如「限时 8 折」），不要写淡入/淡出、位置、时长、字号、颜色等制作说明；没有屏幕文字就留空字符串。edit_plan 仅描述镜头顺序、字幕、声音与节奏，不声称已经完成拼接或生成素材。"
+    "严禁以下偷懒画面：连续多个镜头用抽象光流、粒子、发光球、漂浮数据面板、通用科技背景或慢镜头推近凑时长；"
+    "这类画面没有信息价值，最多只能作为单个转场或背景，且不得连续出现在两个以上镜头。"
+    "每一镜的 visual_description 和 video_prompt 必须写出可见的主体动作与状态变化：谁/什么从哪里变成什么、出现什么新结果；"
+    "禁止用「展示」「呈现」「体现」「氛围」等抽象动词代替具体动作。"
+    "画面主体应是 brief 中真实存在的产品、界面、实物或人物操作；没有真实素材时用实物动作、文字卡片或明确标注的示意，不得臆造产品 UI。"
+    "screen_text 只保留画面必须显示的关键短句，单条不超过 14 个汉字；不要把整句旁白照搬成屏幕文字。"
+    "edit_plan.music_direction 和 sound_design 必须给出具体方向（如「轻快节拍 + 点击音」「无配乐保留录屏原声」），"
+    "不要写「按默认」「无需特别处理」等占位说明。"
 }
 
 DRAMA_INSTRUCTIONS = {

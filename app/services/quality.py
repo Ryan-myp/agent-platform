@@ -39,6 +39,19 @@ _STATE_CHANGE_WORDS = (
     "打开", "进入", "选择", "点击", "输入", "复制", "修改", "提交", "发送", "切换",
     "生成", "出现", "成功", "完成", "返回", "展开", "收起", "看到", "变为", "显示",
 )
+# Generic "tech" filler that video models fall back to when a prompt has no
+# concrete subject or action. A single shot may use it as transition/background,
+# but a run of such shots carries no information and reads as stock footage.
+_ABSTRACT_VISUAL_WORDS = (
+    "光流", "光效", "粒子", "发光球", "漂浮", "抽象", "科技背景", "数据流",
+    "缓慢推近", "缓缓旋转", "光带", "能量流", "汇聚",
+)
+_CONCRETE_SUBJECT_WORDS = (
+    "录屏", "界面", "按钮", "输入框", "官网", "页面", "键盘", "鼠标", "手指",
+    "产品", "设备", "手机", "屏幕", "点击", "选择", "复制", "输入", "修改",
+    "提交", "发起", "打开", "出现", "成功", "响应", "结果",
+)
+_VAGUE_ACTION_WORDS = ("展示", "呈现", "体现", "氛围", "表现", "描绘")
 
 
 def _normalized_copy(value: str) -> str:
@@ -147,6 +160,63 @@ class QualityService:
                                 "部分品牌镜头缺少可见状态变化",
                                 f"{', '.join(static_shots)} 的描述更像静态展示或氛围画面；"
                                 "请为每镜写出动作、前后状态或可辨认的新增信息，避免整片只是缓慢推拉。",
+                            )
+                        abstract_shots: list[str] = []
+                        for shot in shots:
+                            visual_text = " ".join(
+                                str(shot.get(field) or "")
+                                for field in ("visual_description", "image_prompt", "video_prompt")
+                            )
+                            concrete_text = " ".join(
+                                str(shot.get(field) or "")
+                                for field in (
+                                    "purpose", "visual_description", "action",
+                                    "entry_state", "exit_state", "video_prompt", "image_prompt",
+                                )
+                            )
+                            has_concrete = any(word in concrete_text for word in _CONCRETE_SUBJECT_WORDS)
+                            has_abstract = any(word in visual_text for word in _ABSTRACT_VISUAL_WORDS)
+                            if has_abstract and not has_concrete:
+                                abstract_shots.append(str(shot.get("shot_id") or "镜头"))
+                        if abstract_shots:
+                            add(
+                                "marketing_abstract_filler_shots",
+                                "warning",
+                                "部分镜头可能退化为通用科技素材",
+                                f"{', '.join(abstract_shots)} 只有抽象光效 / 背景描述，没有具体主体动作或状态变化；"
+                                "视频模型容易生成空洞的通用画面。请改写为真实产品操作、实物动作或可辨认的信息变化，"
+                                "抽象光效最多作为单个转场或背景。",
+                            )
+                            if len(abstract_shots) >= max(2, len(shots) - 1):
+                                add(
+                                    "marketing_mostly_abstract_plan",
+                                    "warning",
+                                    "整支片以抽象画面为主",
+                                    "绝大多数镜头缺少真实主体与信息增量，成片会像通用素材拼接；"
+                                    "建议先补齐产品事实或演示素材，再重做分镜与镜头任务。",
+                                )
+                        vague_shots = [
+                            str(shot.get("shot_id") or "镜头")
+                            for shot in shots
+                            if not any(
+                                word in " ".join(
+                                    str(shot.get(field) or "")
+                                    for field in ("visual_description", "image_prompt", "video_prompt", "action")
+                                )
+                                for word in _STATE_CHANGE_WORDS
+                            )
+                            and any(
+                                word in str(shot.get("purpose") or "") + str(shot.get("visual_description") or "")
+                                for word in _VAGUE_ACTION_WORDS
+                            )
+                        ]
+                        if vague_shots:
+                            add(
+                                "marketing_vague_visual_actions",
+                                "info",
+                                "画面指导使用了抽象动词",
+                                f"{', '.join(vague_shots)} 用「展示 / 呈现 / 氛围」等词代替具体动作；"
+                                "请把每镜改写为可拍摄的起点动作与可见结果。",
                             )
                         demo = (project.get("workflow") or {}).get("product_demo") or {}
                         rendered = demo.get("rendered_timeline") if isinstance(demo, dict) else None
