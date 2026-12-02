@@ -13,3 +13,4 @@ qa/captures/
 *.pcap
 *.log
 *.tmp
+.workbuddy/
