@@ -2,9 +2,10 @@
 
 整条链路分三步，每一步都可独立重跑：
 1. **分段配音**：读取已确认的逐段口播台词，用克隆音色合成每段音频。
-2. **逐段出镜**：每段用「人像 + 该段音频」生成说话片段，三条路按优先级降级：
+2. **逐段出镜**：每段用「人像 + 该段音频」生成说话片段，四条路按优先级降级：
    - 有 OmniHuman 凭据且媒体可被供应商访问 → 数字人真实出镜（半身、手势都能动）；
-   - 本地 Wav2Lip 环境可用 → 静图补真唇形（嘴对得上音频，身体仍是静图 + 轻微运镜）；
+   - 有视频模型 + 本地 Wav2Lip → 先生成半身手势底片，再逐帧对齐唇形；
+   - 只有本地 Wav2Lip → 静图补真唇形（嘴对得上音频，身体仍是静图 + 轻微运镜）；
    - 都不行 → 静图 + 配音 + 推近，仅用于链路验收。
 3. **拼接成片**：按顺序拼接各段，烧入字幕，输出整条视频。
 
@@ -20,6 +21,7 @@
 from __future__ import annotations
 
 import json
+import math
 import shutil
 import subprocess
 import tempfile
@@ -112,6 +114,7 @@ class LocalLipSyncRenderer:
         self, portrait: bytes, portrait_suffix: str, audio_path: Path,
         workdir: Path, index: int, ffmpeg: str,
         *, screen_text: str = "", font: str | None = None,
+        video_path: Path | None = None,
     ) -> tuple[Path | None, str | None]:
         """渲染一段；失败返回 (None, 原因)，由调用方降级，不中断整条链路。"""
         if not self.available:
@@ -134,6 +137,8 @@ class LocalLipSyncRenderer:
             cmd += ["--subtitle", screen_text]
         if font:
             cmd += ["--font", font]
+        if video_path is not None:
+            cmd += ["--video", str(video_path)]
         try:
             completed = self.runner(
                 cmd, capture_output=True, text=True,
@@ -161,6 +166,7 @@ class TalkingHeadService:
         voice_provider: VoiceCloneProvider,
         *,
         video_provider: Any | None = None,
+        performance_provider: Any | None = None,
         media_url_resolver: Callable[[str], str | None] | None = None,
         lipsync: LocalLipSyncRenderer | None = None,
         ffmpeg_path: str | None = None,
@@ -170,6 +176,7 @@ class TalkingHeadService:
         self.assets = assets
         self.voice_provider = voice_provider
         self.video_provider = video_provider
+        self.performance_provider = performance_provider
         self.resolve_media_url = media_url_resolver
         self.lipsync = lipsync
         self.ffmpeg_path = ffmpeg_path
@@ -399,6 +406,55 @@ class TalkingHeadService:
             raise TalkingHeadError(f"本地渲染第 {index} 段没有产出视频。", 502)
         return clip
 
+    def _render_segment_performance(
+        self, portrait: bytes, portrait_suffix: str, duration: float,
+        workdir: Path, index: int,
+    ) -> tuple[Path | None, str | None]:
+        """用视频模型生成半身手势底片；失败只记录原因，转静态唇形降级。"""
+        provider = self.performance_provider
+        if provider is None or not getattr(provider, "ready", False):
+            return None, None
+        portrait_url = self.assets.save(portrait, portrait_suffix or ".png")
+        seconds = max(5, min(15, int(math.ceil(duration))))
+        prompt = (
+            "以参考图中的同一位人物为主角，生成一段竖屏 9:16 的半身出镜讲解表演。"
+            "腰部以上构图，人物正对镜头，眼神自然交流，头部有轻微点头和表情变化，"
+            "双手配合讲解做自然、清晰、不过度的手势，身体有真实微动，镜头稳定。"
+            "现代简洁的书房或摄影棚背景，柔和专业布光，真实电影质感。"
+            "这是无声表演底片：不要字幕、不要文字、不要旁白，不要出现口型对白，"
+            "不要换人、不要换服装、不要切镜。"
+        )
+        try:
+            result = provider.generate_video(project={
+                "video_prompt": prompt,
+                "reference_images": [portrait_url],
+                "brief": {"duration_seconds": seconds},
+                "duration_seconds": seconds,
+                "aspect_ratio": "9:16",
+                "native_audio": False,
+                "native_subtitles": False,
+            }) or {}
+        except Exception as exc:  # noqa: BLE001 - 视频模型失败不应毁掉整条口播
+            return None, f"半身底片生成失败：{exc}"
+        url = str(result.get("asset_url") or "").strip()
+        if not url:
+            return None, "半身底片生成完成，但没有返回视频地址"
+        target = workdir / f"performance-{index:02d}.mp4"
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme in {"http", "https"}:
+                self._download(url, target)
+            else:
+                source = self._local_path(url)
+                if not source.is_file():
+                    return None, "半身底片地址无法映射到本地媒体文件"
+                target.write_bytes(source.read_bytes())
+        except Exception as exc:  # noqa: BLE001
+            return None, f"半身底片下载失败：{exc}"
+        if target.stat().st_size < 1024:
+            return None, "半身底片文件为空或过小"
+        return target, None
+
     def _render_segment_omnihuman(
         self, portrait: bytes, portrait_suffix: str, audio_path: Path, segment: Segment
     ) -> str | None:
@@ -485,7 +541,9 @@ class TalkingHeadService:
         clips: list[Path] = []
         used_omnihuman = 0
         used_lipsync = 0
+        used_performance = 0
         lipsync_notes: list[str] = []
+        performance_notes: list[str] = []
         with tempfile.TemporaryDirectory(prefix="talking-head-") as tmp:
             workdir = Path(tmp)
             for index, segment in enumerate(segments, start=1):
@@ -508,9 +566,27 @@ class TalkingHeadService:
                     ))
                     continue
 
-                # 没有数字人凭据时，先试本地唇形同步；失败再退静图推近。
+                # 没有数字人凭据时，优先生成「半身 + 手势」底片，再逐帧对齐唇形。
+                # 底片生成或跟踪失败都不重试付费任务，自动退静态唇形。
                 lip_clip, note = (None, None)
-                if self.lipsync is not None:
+                if self.lipsync is not None and self.lipsync.available:
+                    performance_clip, performance_note = self._render_segment_performance(
+                        portrait, portrait_suffix, duration, workdir, index
+                    )
+                    if performance_note:
+                        performance_notes.append(f"第 {segment.shot_id} 段：{performance_note}")
+                    if performance_clip is not None:
+                        lip_clip, note = self.lipsync.render(
+                            portrait, portrait_suffix, audio_path, workdir, index,
+                            self._find_ffmpeg(), screen_text=segment.screen_text,
+                            font=self._font_path(), video_path=performance_clip,
+                        )
+                        if lip_clip is not None:
+                            used_performance += 1
+                        elif note:
+                            performance_notes.append(f"第 {segment.shot_id} 段唇形跟踪失败：{note}")
+                # 半身底片不可用时，退静图唇形；再失败才退静图推近。
+                if lip_clip is None and self.lipsync is not None:
                     lip_clip, note = self.lipsync.render(
                         portrait, portrait_suffix, audio_path, workdir, index, self._find_ffmpeg(),
                         screen_text=segment.screen_text, font=self._font_path(),
@@ -539,6 +615,8 @@ class TalkingHeadService:
             "simulated": used_omnihuman + used_lipsync == 0,
             "omnihuman_segments": used_omnihuman,
             "lipsync_segments": used_lipsync,
+            "performance_segments": used_performance,
+            "performance_notes": performance_notes[:5],
             "lipsync_notes": lipsync_notes[:5],
             "voice_id": voice_id,
             "narration_seconds": narration["total_seconds"],

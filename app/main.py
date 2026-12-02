@@ -337,6 +337,25 @@ def _omnihuman_provider(settings: Settings) -> Any | None:
         return None
 
 
+def _performance_video_provider(settings: Settings, assets: AssetStore) -> Any | None:
+    """口播半身底片使用默认视频模型；OmniHuman 仍由独立 provider 负责。"""
+    profile_id = settings.model_catalog.defaults.get("video")
+    if not profile_id:
+        return None
+    profile = settings.model_catalog.profiles.get(profile_id)
+    if profile is None or profile.adapter == "omnihuman_video":
+        return None
+    api_key = settings.api_key_for(profile)
+    if not api_key:
+        return None
+    try:
+        from app.providers.media import create_video_provider
+
+        return create_video_provider(profile, api_key, assets)
+    except Exception:
+        return None
+
+
 def create_app(
     *,
     database_path: Path | None = None,
@@ -404,6 +423,7 @@ def create_app(
         assets,
         voice_clone_provider,
         video_provider=_omnihuman_provider(current_settings),
+        performance_provider=video_provider or _performance_video_provider(current_settings, assets),
         lipsync=LocalLipSyncRenderer(LipSyncConfig.from_env()),
     )
     reviews = ReviewService(store)
