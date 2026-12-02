@@ -27,6 +27,7 @@ import argparse
 import json
 import math
 import os
+import shutil
 import subprocess
 import sys
 import wave
@@ -109,17 +110,120 @@ def _crop_box(box, shape, pads) -> tuple[int, int, int, int]:
     )
 
 
-def _blend_mask(size: tuple[int, int], feather: float = 0.06):
-    """整块取模型结果，只在四周羽化几像素，避免裁剪边界出现硬线。"""
+def _blend_mask(size: tuple[int, int], feather: float = 0.06, blend_start: float = 0.42):
+    """只把「下半张脸」交给模型结果，上半张脸保留原图。
+
+    Wav2Lip 的输入是把 96×96 脸的下半部分涂黑，模型只负责重建嘴部；
+    它输出的上半部分本质上是从参考图复制来的低清版本。若把整块脸都
+    换成模型输出，眼睛、皮肤纹理、发丝会被无谓地降到 96×96 再放大，
+    整张脸就「发软」。因此这里让权重从脸部中线平滑升起，只覆盖嘴和下巴。
+
+    纵向节奏：额头/眼睛 0 → 中线附近渐变 → 嘴部 1 → 下巴外缘再收一点，
+    避免下边界出现水平硬线。
+    """
     import cv2
     import numpy as np
 
     width, height = size
-    mask = np.zeros((height, width), dtype=np.float32)
-    mask[int(height * 0.03):int(height * 0.97), int(width * 0.03):int(width * 0.97)] = 1.0
+    rows = np.linspace(0.0, 1.0, height, dtype=np.float32)[:, None]
+    cols = np.linspace(0.0, 1.0, width, dtype=np.float32)[None, :]
+
+    vertical = np.clip((rows - blend_start) / 0.14, 0.0, 1.0)
+    # 下巴外缘略收，防止裁剪框底边露出接缝
+    vertical *= np.clip((0.97 - rows) / 0.06, 0.0, 1.0)
+    horizontal = np.clip((cols - 0.06) / 0.10, 0.0, 1.0)
+    horizontal *= np.clip((0.94 - cols) / 0.10, 0.0, 1.0)
+
+    mask = (vertical * horizontal).astype(np.float32)
     kernel = max(3, int(min(width, height) * feather) // 2 * 2 + 1)
     mask = cv2.GaussianBlur(mask, (kernel, kernel), 0)
     return mask[..., None]
+
+
+def _sharpen(region, amount: float = 0.45, sigma: float = 1.1):
+    """补偿 96×96 → 大图放大丢掉的高频，只作用在模型结果区域。"""
+    import cv2
+
+    if amount <= 0:
+        return region
+    blurred = cv2.GaussianBlur(region, (0, 0), sigma)
+    return cv2.addWeighted(region, 1.0 + amount, blurred, -amount, 0)
+
+
+FONT_CANDIDATES = (
+    "/System/Library/Fonts/STHeiti Medium.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+)
+
+
+def _ffmpeg_supports_drawtext(candidate: str) -> bool:
+    try:
+        probe = subprocess.run(
+            [candidate, "-hide_banner", "-filters"],
+            capture_output=True, text=True, timeout=15, check=False,
+        )
+        return "drawtext" in (probe.stdout or "")
+    except (subprocess.SubprocessError, OSError):
+        return False
+
+
+def _find_ffmpeg_with_subtitles() -> str:
+    """挑一个编了 drawtext 的 ffmpeg；都没有就退回系统 ffmpeg。
+
+    独立 venv 里通常没装 imageio_ffmpeg，因此额外在主项目 .venv 的
+    binaries 目录里找；找不到支持字幕滤镜的版本也不算错误，调用方会
+    跳过字幕并在结果里标注，不会毁掉整段片子。
+    """
+    candidates: list[str] = []
+    try:
+        import imageio_ffmpeg
+
+        candidates.append(imageio_ffmpeg.get_ffmpeg_exe())
+    except (ImportError, RuntimeError, OSError):
+        pass
+    project_root = Path(__file__).resolve().parents[2]
+    for binary in sorted((project_root / ".venv" / "lib").glob("python*/site-packages/imageio_ffmpeg/binaries/ffmpeg-*")):
+        if binary.is_file() and os.access(binary, os.X_OK):
+            candidates.append(str(binary))
+    system = shutil.which("ffmpeg")
+    if system:
+        candidates.append(system)
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file() and _ffmpeg_supports_drawtext(candidate):
+            return candidate
+    return candidates[0] if candidates else "ffmpeg"
+
+
+def _subtitle_filter(text: str, font: str, width: int, height: int, folder: Path):
+    """生成顶部屏幕文字滤镜；文本走 textfile 避免 drawtext 转义地狱。
+
+    返回 (filter, 临时文件)。没有可用字体时返回 (None, None)，
+    由调用方在结果里如实标注，而不是烧出一堆方块。
+    """
+    clean = " ".join((text or "").split())
+    if not clean:
+        return None, None
+    font_path = font or next((p for p in FONT_CANDIDATES if Path(p).is_file()), "")
+    if not font_path or not Path(font_path).is_file():
+        return None, None
+    handle = folder / f".wav2lip-subtitle-{os.getpid()}.txt"
+    handle.write_text(clean, encoding="utf-8")
+
+    def esc(value: str) -> str:
+        return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
+
+    size = max(28, min(88, round(height * 0.032 / 2) * 2))
+    border = max(6, size // 4)
+    expression = (
+        f"drawtext=fontfile='{esc(font_path)}':textfile='{esc(str(handle))}':"
+        f"fontcolor=white:fontsize={size}:"
+        f"x=(w-text_w)/2:y=h*0.10:"
+        f"box=1:boxcolor=black@0.45:boxborderw={border}"
+    )
+    return expression, handle
 
 
 def _camera_motion(frame, index: int, total: int, fps: int, strength: float):
@@ -180,13 +284,20 @@ def main() -> int:
     parser.add_argument("--batch", type=int, default=16)
     parser.add_argument("--pads", type=int, nargs=4, default=[0, 10, 0, 0])
     parser.add_argument("--motion", type=float, default=0.7, help="运镜强度，0 关闭")
+    parser.add_argument("--sharpen", type=float, default=0.45,
+                        help="嘴部锐化强度，补偿 96x96 上采样；0 关闭")
+    parser.add_argument("--blend-start", type=float, default=0.42,
+                        help="模型结果从脸部高度的多少开始接管（0-1）")
+    parser.add_argument("--subtitle", default="",
+                        help="该段屏幕文字，用 drawtext 直接烧进画面顶部")
+    parser.add_argument("--font", default="", help="字幕字体文件路径")
     parser.add_argument(
         "--size", default="",
         help="输出尺寸 WxH；留空保持人像原始尺寸。多段拼接时必须统一，否则 concat 失败",
     )
     parser.add_argument("--audio-bitrate", default="128k")
     parser.add_argument("--device", default="cpu", help="cpu 或 mps")
-    parser.add_argument("--ffmpeg", default="ffmpeg")
+    parser.add_argument("--ffmpeg", default="", help="留空时自动探测带 libass 的 ffmpeg")
     args = parser.parse_args()
 
     root = Path(args.root).expanduser().resolve()
@@ -246,7 +357,7 @@ def main() -> int:
     total_frames = len(mel_chunks)
     face_crop = image[y1:y2, x1:x2].copy()
     crop_size = (x2 - x1, y2 - y1)
-    blend = _blend_mask(crop_size)
+    blend = _blend_mask(crop_size, blend_start=args.blend_start)
 
     model = Wav2Lip()
     state = torch.load(str(checkpoint), map_location="cpu")
@@ -258,24 +369,39 @@ def main() -> int:
     device = torch.device(args.device)
     model.to(device)
 
+    ffmpeg_path = args.ffmpeg or _find_ffmpeg_with_subtitles()
     writer_cmd = [
-        args.ffmpeg, "-hide_banner", "-loglevel", "error", "-y",
+        ffmpeg_path, "-hide_banner", "-loglevel", "error", "-y",
         "-f", "rawvideo", "-pix_fmt", "bgr24",
         "-s", f"{image.shape[1]}x{image.shape[0]}",
         "-r", str(args.fps), "-i", "-",
         "-i", str(audio_path),
     ]
+    video_filters = []
+    output_width, output_height = image.shape[1], image.shape[0]
     if args.size:
         width, _, height = args.size.partition("x")
         if not (width.isdigit() and height.isdigit()):
             return _fail("bad_size", f"--size 需要 WxH 形式，收到：{args.size}")
+        output_width, output_height = int(width), int(height)
         # 先等比放大到铺满，再居中裁切，保证不同人像比例都落到同一画幅
-        writer_cmd += [
-            "-vf", (
-                f"scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height}"
-            )
-        ]
+        video_filters.append(
+            f"scale={width}:{height}:force_original_aspect_ratio=increase,"
+            f"crop={width}:{height}"
+        )
+    subtitle_expression, subtitle_tmp = _subtitle_filter(
+        args.subtitle, args.font, output_width, output_height, out_path.parent
+    )
+    if subtitle_expression and not _ffmpeg_supports_drawtext(ffmpeg_path):
+        # 字幕是锦上添花，不该让整段片子因为缺滤镜而失败。
+        subtitle_expression = None
+        if subtitle_tmp is not None:
+            subtitle_tmp.unlink(missing_ok=True)
+            subtitle_tmp = None
+    if subtitle_expression:
+        video_filters.append(subtitle_expression)
+    if video_filters:
+        writer_cmd += ["-vf", ",".join(video_filters)]
     writer_cmd += [
         "-c:v", "libx264", "-preset", "medium", "-crf", "18",
         "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", args.audio_bitrate,
@@ -288,6 +414,7 @@ def main() -> int:
         stderr=subprocess.PIPE,
     )
 
+    broken = None
     try:
         for offset in range(0, total_frames, args.batch):
             chunk = mel_chunks[offset: offset + args.batch]
@@ -311,23 +438,36 @@ def main() -> int:
             prediction = prediction.cpu().numpy().transpose(0, 2, 3, 1) * 255
             for local, pred in enumerate(prediction):
                 frame = image.copy()
-                # 羽化融合：只有下半张脸取模型结果，其余保留原图，
-                # 否则 96×96 上采样回大图会留一块明显的低清矩形。
-                blended = cv2.resize(pred.astype(np.float32), crop_size, interpolation=cv2.INTER_CUBIC)
-                blended = blended * blend + face_crop.astype(np.float32) * (1.0 - blend)
+                # 只融下半张脸：上半部分保留原图锐度，模型结果先做轻度
+                # unsharp 补偿 96×96 放大丢掉的高频，再按权重融合。
+                predicted = cv2.resize(
+                    pred.astype(np.float32), crop_size, interpolation=cv2.INTER_CUBIC
+                )
+                predicted = _sharpen(predicted, amount=args.sharpen)
+                blended = predicted * blend + face_crop.astype(np.float32) * (1.0 - blend)
                 frame[y1:y2, x1:x2] = np.clip(blended, 0, 255).astype(np.uint8)
                 frame = _camera_motion(
                     frame, offset + local, total_frames, args.fps, args.motion
                 )
                 writer.stdin.write(frame.tobytes())
+    except BrokenPipeError as exc:
+        # ffmpeg 启动即失败（滤镜/字体/编码器问题）时，把它的 stderr 带出来，
+        # 否则上层只看到一个莫名其妙的 BrokenPipe，排查无从下手。
+        broken = exc
     finally:
+        if subtitle_tmp is not None:
+            try:
+                subtitle_tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
         if writer.stdin:
             writer.stdin.close()
         stderr = writer.stderr.read().decode("utf-8", "ignore") if writer.stderr else ""
         code = writer.wait()
 
-    if code != 0:
-        return _fail("ffmpeg_failed", stderr[-800:])
+    if code != 0 or broken is not None:
+        detail = stderr[-800:] or f"ffmpeg 提前退出（{type(broken).__name__}）"
+        return _fail("ffmpeg_failed", detail)
     if not out_path.is_file() or out_path.stat().st_size < 1024:
         return _fail("empty_output", "输出文件缺失或过小")
 
@@ -341,6 +481,8 @@ def main() -> int:
         "face_box": [x1, y1, x2, y2],
         "detector": detector_name,
         "motion": args.motion,
+        "subtitle_burned": bool(subtitle_expression),
+        "font": args.font or next((p for p in FONT_CANDIDATES if Path(p).is_file()), ""),
     }, ensure_ascii=False))
     return 0
 
