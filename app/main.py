@@ -425,6 +425,7 @@ def create_app(
         video_provider=_omnihuman_provider(current_settings),
         performance_provider=video_provider or _performance_video_provider(current_settings, assets),
         lipsync=LocalLipSyncRenderer(LipSyncConfig.from_env()),
+        default_mode="native",
     )
     reviews = ReviewService(store)
     storyboard_canvas = StoryboardCanvasService(store)
@@ -1798,7 +1799,7 @@ def create_app(
         if not _is_loopback(client_host) or not _is_same_origin_request(request):
             raise HTTPException(status_code=403, detail="口播视频生成仅允许从本机工作台发起。")
         try:
-            result = run(talking_head.render, project_id, payload.voice_id)
+            result = run(talking_head.render, project_id, payload.voice_id, mode=payload.mode)
         except TalkingHeadError as error:
             raise HTTPException(status_code=error.status_code, detail=str(error)) from error
         return {**result, "project": decorate_project(run(workflow.get_project, project_id))}

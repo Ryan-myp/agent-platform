@@ -1,21 +1,24 @@
 """口播智能体编排：把口播稿变成「真人出镜讲解」视频。
 
-整条链路分三步，每一步都可独立重跑：
-1. **分段配音**：读取已确认的逐段口播台词，用克隆音色合成每段音频。
-2. **逐段出镜**：每段用「人像 + 该段音频」生成说话片段，四条路按优先级降级：
-   - 有 OmniHuman 凭据且媒体可被供应商访问 → 数字人真实出镜（半身、手势都能动）；
-   - 有视频模型 + 本地 Wav2Lip → 先生成半身手势底片，再逐帧对齐唇形；
-   - 只有本地 Wav2Lip → 静图补真唇形（嘴对得上音频，身体仍是静图 + 轻微运镜）；
-   - 都不行 → 静图 + 配音 + 推近，仅用于链路验收。
-3. **拼接成片**：按顺序拼接各段，烧入字幕，输出整条视频。
+两条出片路线（``mode``）：
+- ``native``（工作台默认）：**纯文生视频**。按语义把每段台词切成 5–15 秒子切片，
+  每段用「参考人像 + 该片台词」让视频模型一次生成画面与原生音轨，口型由模型
+  原生渲染，不经任何后期唇形贴图；只烧字幕、按顺序拼接。清晰度等于模型输出，
+  代价是音色为模型原生音色（非克隆音色），且多段之间形象可能有轻微漂移。
+- ``hybrid``：先克隆音色 TTS，再按四级优先级出镜
+  （OmniHuman > 半身底片 + Wav2Lip > 静图 + Wav2Lip > 静图推近）。
+
+两条路线共用「逐段生成 → 拼接 → 字幕」链路，差别只在每段用什么生成、要不要
+后期驱动口型。``native`` 失败时明确报错，不静默退回 ``hybrid``——后者会把嘴
+重新糊一遍，不是用户想要的结果。
 
 设计取舍：
-- 只有 OmniHuman 会连人带动；本地唇形是「脸活、身体不动」，
-  结果里用 ``omnihuman_segments`` / ``lipsync_segments`` 分开计数，
-  上层能准确判断这条片子是哪种质量档。
-- 真实数字人路径需要供应商能访问到人像与音频的公网地址；本机 ``/media/...`` 供应商取不到，
-  因此需配置可公网访问的媒体地址解析器（``media_url_resolver``），否则明确跳过并降级。
-- 本地唇形失败不抛错，只记录 ``lipsync_notes`` 后降级——一段渲染失败不该毁掉整条片子。
+- ``hybrid`` 里只有 OmniHuman 会连人带动；本地唇形是「脸活、身体不动」，
+  结果里用 ``omnihuman_segments`` / ``lipsync_segments`` 分开计数。
+- 真实数字人路径需要供应商能访问到人像与音频的公网地址；本机 ``/media/...``
+  供应商取不到，因此需配置 ``media_url_resolver``，否则明确跳过并降级。
+- ``hybrid`` 的本地唇形失败不抛错，只记录 ``lipsync_notes`` 后降级——
+  一段渲染失败不该毁掉整条片子。
 """
 
 from __future__ import annotations
@@ -30,9 +33,13 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
-from app.providers.media import AssetStore
+from app.providers.media import AssetStore, VideoSubmissionUncertainError
 from app.providers.voice_clone import VoiceCloneError, VoiceCloneProvider
 from app.store import ProjectStore
+
+NATIVE_MIN_SECONDS = 5
+NATIVE_MAX_SECONDS = 15
+NATIVE_CHARS_PER_SECOND = 4.5
 
 
 class TalkingHeadError(RuntimeError):
@@ -171,6 +178,7 @@ class TalkingHeadService:
         lipsync: LocalLipSyncRenderer | None = None,
         ffmpeg_path: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+        default_mode: str = "hybrid",
     ):
         self.store = store
         self.assets = assets
@@ -181,6 +189,7 @@ class TalkingHeadService:
         self.lipsync = lipsync
         self.ffmpeg_path = ffmpeg_path
         self.runner = runner
+        self.default_mode = default_mode if default_mode in {"native", "hybrid"} else "hybrid"
 
     # ---------- 读取与校验 ----------
 
@@ -372,6 +381,27 @@ class TalkingHeadService:
 
     # ---------- 出镜片段 ----------
 
+    def _materialize_video(self, url: str, target: Path) -> str | None:
+        """把 provider 返回的视频地址落到本地；成功返回 None，失败返回原因短语。
+
+        原因文案刻意写成可直接拼接的形式（``半身底片`` + 原因），
+        hybrid 的降级提示和 native 的报错能复用同一段逻辑。
+        """
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme in {"http", "https"}:
+                self._download(url, target)
+            else:
+                source = self._local_path(url)
+                if not source.is_file():
+                    return "地址无法映射到本地媒体文件"
+                target.write_bytes(source.read_bytes())
+        except Exception as exc:  # noqa: BLE001
+            return f"下载失败：{exc}"
+        if target.stat().st_size < 1024:
+            return "文件为空或过小"
+        return None
+
     def _render_segment_clip(
         self, portrait: bytes, portrait_suffix: str, audio_path: Path,
         duration: float, screen_text: str, workdir: Path, index: int,
@@ -440,20 +470,104 @@ class TalkingHeadService:
         if not url:
             return None, "半身底片生成完成，但没有返回视频地址"
         target = workdir / f"performance-{index:02d}.mp4"
-        try:
-            parsed = urlparse(url)
-            if parsed.scheme in {"http", "https"}:
-                self._download(url, target)
-            else:
-                source = self._local_path(url)
-                if not source.is_file():
-                    return None, "半身底片地址无法映射到本地媒体文件"
-                target.write_bytes(source.read_bytes())
-        except Exception as exc:  # noqa: BLE001
-            return None, f"半身底片下载失败：{exc}"
-        if target.stat().st_size < 1024:
-            return None, "半身底片文件为空或过小"
+        note = self._materialize_video(url, target)
+        if note:
+            return None, f"半身底片{note}"
         return target, None
+
+    @staticmethod
+    def _native_slices(segment: Segment) -> list[str]:
+        """把一段台词切成视频模型单次能承载的 5–15 秒切片。
+
+        先按句读标点切，再按 4.5 字/秒贪心合并；没有标点的长句按字数硬切，
+        避免模型受时长上限限制把台词截断、漏读。字幕仍按原段统一烧录。
+        """
+        import re
+
+        text = " ".join((segment.text or "").split())
+        if not text:
+            return []
+        parts = [p.strip() for p in re.split(r"(?<=[。！？；!?;，,])", text) if p.strip()]
+        if not parts:
+            parts = [text]
+        limit = int(NATIVE_MAX_SECONDS * NATIVE_CHARS_PER_SECOND)
+        chunks: list[str] = []
+        for part in parts:
+            while len(part) > limit:
+                cut = part.rfind("，", 0, limit)
+                if cut < limit // 2:
+                    cut = limit
+                chunks.append(part[:cut].strip())
+                part = part[cut:].strip()
+            if part:
+                chunks.append(part)
+        slices: list[str] = []
+        current = ""
+        for chunk in chunks:
+            candidate = current + chunk
+            if current and len(candidate) / NATIVE_CHARS_PER_SECOND > NATIVE_MAX_SECONDS:
+                slices.append(current)
+                current = chunk
+            else:
+                current = candidate
+        if current:
+            slices.append(current)
+        return slices
+
+    def _render_segment_native(
+        self, portrait: bytes, portrait_suffix: str, spoken: str,
+        screen_text: str, seconds: int, workdir: Path, index: int,
+    ) -> Path:
+        """纯文生视频：参考人像 + 台词 → 画面与原生音轨一次成型。
+
+        不做 TTS、不做 Wav2Lip；台词通过 ``dialogue`` 交给模型的原生音轨，
+        口型由模型自己渲染，清晰度等于视频模型输出。
+        """
+        provider = self.performance_provider
+        if provider is None or not getattr(provider, "ready", False):
+            raise TalkingHeadError(
+                "纯文生视频模式需要可用的视频模型凭据，请先配置默认视频模型的 API Key。", 503
+            )
+        portrait_url = self.assets.save(portrait, portrait_suffix or ".png")
+        prompt = (
+            "以参考图中的同一位人物为主角，生成一段竖屏 9:16 的半身出镜口播讲解。"
+            "人物正对镜头，用自然的中文口语把台词完整讲出来，口型与声音严格同步，"
+            "眼神与观众交流，头部有轻微点头，双手配合讲解做自然手势，身体有真实微动，"
+            "镜头稳定、不切镜、不推拉。"
+            "形象必须全程保持一致：同一张脸、同一发型、同一件衣服、同一个背景与布光，"
+            "不要换人、不要换服装、不要换场景、不要出现第二个人。"
+            "现代简洁书房或摄影棚背景，柔和专业布光，真实电影质感。"
+            "画面里不要出现任何文字、字幕、水印或图标。"
+        )
+        try:
+            result = provider.generate_video(project={
+                "video_prompt": prompt,
+                "reference_images": [portrait_url],
+                "dialogue": spoken,
+                "screen_text": screen_text,
+                "brief": {"duration_seconds": seconds},
+                "duration_seconds": seconds,
+                "aspect_ratio": "9:16",
+                "native_audio": True,
+                "native_subtitles": False,
+            }) or {}
+        except VideoSubmissionUncertainError as exc:
+            # 供应商 5xx 时任务可能已被受理，按项目约定绝不自动重试，
+            # 否则会重复扣费；把「先核对任务」的指引原样交给上层。
+            raise TalkingHeadError(
+                f"第 {index} 个切片提交结果不确定：{exc} "
+                "为避免重复扣费，本次不自动重试，请核对供应商任务后再发起。", 502
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - 付费任务失败要带出原因
+            raise TalkingHeadError(f"第 {index} 个切片生成失败：{exc}", 502) from exc
+        url = str(result.get("asset_url") or "").strip()
+        if not url:
+            raise TalkingHeadError(f"第 {index} 个切片生成完成但没有返回视频地址。", 502)
+        target = workdir / f"native-{index:02d}.mp4"
+        note = self._materialize_video(url, target)
+        if note:
+            raise TalkingHeadError(f"第 {index} 个切片{note}", 502)
+        return target
 
     def _render_segment_omnihuman(
         self, portrait: bytes, portrait_suffix: str, audio_path: Path, segment: Segment
@@ -485,7 +599,8 @@ class TalkingHeadService:
     # ---------- 拼接 ----------
 
     def _burn_remote_subtitle(
-        self, clip: Path, screen_text: str, workdir: Path, index: int
+        self, clip: Path, screen_text: str, workdir: Path, index: int,
+        *, crf: int = 20,
     ) -> Path:
         """数字人片段是远端成片，字幕只能二次转码烧入。
 
@@ -499,7 +614,7 @@ class TalkingHeadService:
             self._find_ffmpeg(), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
             "-i", str(clip),
             "-vf", expression,
-            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
             "-pix_fmt", "yuv420p", "-c:a", "copy", str(output),
         ]
         try:
@@ -530,12 +645,85 @@ class TalkingHeadService:
 
     # ---------- 主流程 ----------
 
-    def render(self, project_id: str, voice_id: str) -> dict[str, Any]:
+    def _render_native(
+        self, project: dict[str, Any], segments: list[Segment],
+        portrait: bytes, portrait_suffix: str,
+    ) -> dict[str, Any]:
+        """纯文生视频：逐切片生成原生口播片段，只烧字幕并拼接。"""
+        provider = self.performance_provider
+        if provider is None or not getattr(provider, "ready", False):
+            raise TalkingHeadError(
+                "纯文生视频模式需要可用的视频模型凭据；如需克隆音色与本地唇形，"
+                "请改用 mode=hybrid。", 503
+            )
+        clips: list[Path] = []
+        burned_subtitles = False
+        with tempfile.TemporaryDirectory(prefix="talking-head-native-") as tmp:
+            workdir = Path(tmp)
+            index = 0
+            for segment in segments:
+                for spoken in self._native_slices(segment):
+                    index += 1
+                    seconds = max(
+                        NATIVE_MIN_SECONDS,
+                        min(NATIVE_MAX_SECONDS,
+                            math.ceil(len(spoken) / NATIVE_CHARS_PER_SECOND)),
+                    )
+                    clip = self._render_segment_native(
+                        portrait, portrait_suffix, spoken, segment.screen_text,
+                        seconds, workdir, index,
+                    )
+                    if segment.screen_text:
+                        # 字幕是文字层，不碰人脸；高码率转码尽量保住原生清晰度。
+                        clip = self._burn_remote_subtitle(
+                            clip, segment.screen_text, workdir, index, crf=16
+                        )
+                        burned_subtitles = True
+                    clips.append(clip)
+            if not clips:
+                raise TalkingHeadError("没有可生成的口播切片。", 422)
+            final = workdir / "final.mp4"
+            self._concat(clips, final, workdir)
+            duration = self._probe_duration(final)
+            asset_url = self.assets.save(final.read_bytes(), ".mp4")
+
+        result = {
+            "asset_url": asset_url,
+            "mode": "native",
+            "segment_count": len(segments),
+            "native_segments": len(clips),
+            "lip_sync": True,
+            "simulated": False,
+            "omnihuman_segments": 0,
+            "lipsync_segments": 0,
+            "performance_segments": 0,
+            "native_subtitles_burned": burned_subtitles,
+            "native_notes": [],
+            "voice_id": None,
+            "narration_seconds": duration,
+            "quality_note": (
+                "画面、声音、口型均由视频模型一次生成，无后期唇形贴图；"
+                "音色为模型原生音色（非克隆音色），多段之间人物形象可能轻微漂移。"
+            ),
+        }
+        project = self._get_project(project["id"])
+        video = project.setdefault("workflow", {}).setdefault("video", {})
+        video["talking_head_output"] = result
+        self.store.save(project)
+        return result
+
+    def render(self, project_id: str, voice_id: str | None = None,
+               *, mode: str | None = None) -> dict[str, Any]:
+        selected = (mode or self.default_mode or "hybrid").strip().lower()
+        if selected not in {"native", "hybrid"}:
+            raise TalkingHeadError(f"未知的口播出片模式：{selected}", 422)
         project = self._get_project(project_id)
         segments = self._segments(project)
         portrait, portrait_suffix = self._resolve_portrait_bytes(project)
+        if selected == "native":
+            return self._render_native(project, segments, portrait, portrait_suffix)
 
-        narration = self.synthesize_segments(project_id, voice_id)
+        narration = self.synthesize_segments(project_id, voice_id or "")
         project = self._get_project(project_id)
 
         clips: list[Path] = []
@@ -610,6 +798,7 @@ class TalkingHeadService:
 
         result = {
             "asset_url": asset_url,
+            "mode": "hybrid",
             "segment_count": len(segments),
             "lip_sync": used_omnihuman + used_lipsync == len(segments),
             "simulated": used_omnihuman + used_lipsync == 0,

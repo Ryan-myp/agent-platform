@@ -166,12 +166,52 @@ def test_render_talking_head_produces_video(client: TestClient, tmp_path: Path):
 
     response = client.post(
         f"/api/projects/{pid}/talking-head/render",
-        json={"voice_id": clone["voice_id"]},
+        json={"voice_id": clone["voice_id"], "mode": "hybrid"},
         headers={"Origin": "http://testserver"},
     )
     assert response.status_code == 200, response.text
     result = response.json()
     assert result["asset_url"].endswith(".mp4")
     assert result["segment_count"] == 1
+    assert result["mode"] == "hybrid"
     # 未配置数字人 → 本地兜底
     assert result["simulated"] is True
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="需要本机 ffmpeg")
+def test_native_mode_is_default_and_reports_missing_provider(client: TestClient, tmp_path: Path):
+    """工作台默认走纯文生视频；没有视频模型凭据时明确报错，不静默降级。"""
+    project = client.post(
+        "/api/projects",
+        json={"track": "talking_head", "business": "AI 科普", "product": "口播",
+              "audience": "大众", "duration_seconds": 20},
+    ).json()
+    pid = project["id"]
+
+    png = tmp_path / "portrait.png"
+    import subprocess
+
+    subprocess.run(
+        [shutil.which("ffmpeg"), "-hide_banner", "-loglevel", "error", "-y",
+         "-f", "lavfi", "-i", "color=c=white:s=64x64:d=1", "-frames:v", "1", str(png)],
+        check=True, capture_output=True,
+    )
+    portrait_url = client.app.state.assets.save(png.read_bytes(), ".png")
+    store = client.app.state.workflow.store
+    stored = store.get(pid)
+    stored["workflow"]["video"] = {
+        "shots": [
+            {"shot_id": "S01", "duration_seconds": 5, "voiceover": "原生口播测试内容。",
+             "screen_text": "测试", "image": {"status": "ready", "asset_url": portrait_url}},
+        ]
+    }
+    store.save(stored)
+
+    # 不传 voice_id：native 用模型原生音轨，本来就不需要克隆音色
+    response = client.post(
+        f"/api/projects/{pid}/talking-head/render",
+        json={},
+        headers={"Origin": "http://testserver"},
+    )
+    assert response.status_code == 503, response.text
+    assert "视频模型" in response.json()["detail"]

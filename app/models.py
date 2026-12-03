@@ -61,9 +61,14 @@ class NarrationGenerateRequest(BaseModel):
 
 
 class TalkingHeadRenderRequest(BaseModel):
-    """口播视频生成请求：指定克隆音色，按已确认的分段一次性出片。"""
+    """口播视频生成请求。
 
-    voice_id: str = Field(min_length=1, max_length=120)
+    默认走服务注入的出片模式（工作台为纯文生视频 ``native``，用模型原生音轨，
+    不需要克隆音色）；显式传 ``mode=hybrid`` 才需要 ``voice_id``。
+    """
+
+    voice_id: str | None = Field(default=None, max_length=120)
+    mode: Literal["native", "hybrid"] | None = None
 
 
 class MarketingFinalizeRequest(AssemblySettingsUpdate):

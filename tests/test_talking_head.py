@@ -720,3 +720,117 @@ def test_cli_exposes_mouth_window_controls():
     )
     for flag in ("--mouth-window", "--blend-start", "--sharpen", "--detect-interval"):
         assert flag in result.stdout
+
+
+# ---------- 纯文生视频（native） ----------
+
+def test_native_slices_are_lossless_and_bounded():
+    """长段按语义切成 5-15s 切片，拼回去不能丢字；短段保持一片。"""
+    from types import SimpleNamespace
+
+    from app.services.talking_head import NATIVE_CHARS_PER_SECOND, NATIVE_MAX_SECONDS
+
+    text = "第一句话说清楚问题是什么。" * 12
+    parts = TalkingHeadService._native_slices(SimpleNamespace(text=text))
+    assert len(parts) > 1
+    assert "".join(parts) == text
+    assert all(len(p) / NATIVE_CHARS_PER_SECOND <= NATIVE_MAX_SECONDS + 1 for p in parts)
+
+    short = TalkingHeadService._native_slices(SimpleNamespace(text="今天聊一个反常识结论。"))
+    assert short == ["今天聊一个反常识结论。"]
+
+
+def test_native_render_uses_model_audio_without_tts(tmp_path: Path):
+    """native 不走克隆 TTS、不跑 Wav2Lip，台词交给模型原生音轨。"""
+    performance = StubPerformance()
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=performance, default_mode="native",
+    )
+    service._download = lambda url, target: target.write_bytes(b"NATIVE_MP4" * 200)
+    result = service.render(project["id"])
+
+    assert result["mode"] == "native"
+    assert result["native_segments"] == 2
+    assert result["lip_sync"] is True
+    assert result["simulated"] is False
+    assert result["lipsync_segments"] == 0
+    assert result["performance_segments"] == 0
+    assert result["voice_id"] is None
+    assert result["native_subtitles_burned"] is True
+    assert result["asset_url"].endswith(".mp4")
+    assert service.voice_provider.calls == []
+    assert len(performance.calls) == 2
+    for call in performance.calls:
+        assert call["native_audio"] is True
+        assert call["native_subtitles"] is False
+        assert call["dialogue"]
+        assert call["reference_images"]
+        assert call["aspect_ratio"] == "9:16"
+        assert 5 <= call["duration_seconds"] <= 15
+
+
+def test_native_render_requires_video_provider(tmp_path: Path):
+    """没有视频模型凭据时明确报错，而不是悄悄退回会糊嘴的 hybrid。"""
+    service, project = _service_with_portrait(tmp_path, default_mode="native")
+    with pytest.raises(TalkingHeadError) as exc:
+        service.render(project["id"])
+    assert exc.value.status_code == 503
+    assert "视频模型" in str(exc.value)
+
+
+def test_native_render_failure_does_not_fall_back_to_lipsync(tmp_path: Path):
+    """生成失败要带出原因并停下，不能偷偷切回本地唇形。"""
+    performance = StubPerformance(fail=True)
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=performance, lipsync=lipsync,
+        default_mode="native",
+    )
+    with pytest.raises(TalkingHeadError) as exc:
+        service.render(project["id"])
+    assert exc.value.status_code == 502
+    assert "切片生成失败" in str(exc.value)
+    assert lipsync.calls == 0
+    assert service.voice_provider.calls == []
+
+
+def test_render_explicit_hybrid_overrides_default(tmp_path: Path):
+    """显式 mode=hybrid 仍能走原来的克隆音色 + 唇形链路。"""
+    lipsync = StubLipSync([("clip",), ("clip",)])
+    service, project = _service_with_portrait(
+        tmp_path, lipsync=lipsync, default_mode="native",
+    )
+    result = service.render(project["id"], "vc-1", mode="hybrid")
+    assert result["mode"] == "hybrid"
+    assert result["lipsync_segments"] == 2
+
+
+def test_render_rejects_unknown_mode(tmp_path: Path):
+    service, project = _service_with_portrait(tmp_path, default_mode="native")
+    with pytest.raises(TalkingHeadError):
+        service.render(project["id"], "vc-1", mode="nonsense")
+
+
+def test_native_uncertain_submission_does_not_retry(tmp_path: Path):
+    """供应商 5xx 时任务可能已受理，必须停下并提示核对，绝不自动重试。"""
+    from app.providers.media import VideoSubmissionUncertainError
+
+    class UncertainProvider:
+        ready = True
+
+        def __init__(self):
+            self.calls = 0
+
+        def generate_video(self, project):
+            self.calls += 1
+            raise VideoSubmissionUncertainError("供应商 HTTP 502，任务是否已受理未知。")
+
+    provider = UncertainProvider()
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=provider, default_mode="native",
+    )
+    with pytest.raises(TalkingHeadError) as exc:
+        service.render(project["id"])
+    assert provider.calls == 1
+    assert "不自动重试" in str(exc.value)
+    assert service.voice_provider.calls == []
