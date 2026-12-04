@@ -278,6 +278,7 @@ h1, h2, p { margin-top: 0; }
 .talking-head-controls .form-note { margin: 0; }
 .talking-head-controls [role="status"] { color: var(--muted); font-size: 10px; }
 .talking-head-panel .video-preview video { max-height: 480px; }
+.brand-video-panel .talking-head-panel-body { grid-template-columns: minmax(0, 1fr); }
 @media (max-width: 900px) { .talking-head-panel-body { grid-template-columns: 1fr; } }
 
 .marketing-readiness,

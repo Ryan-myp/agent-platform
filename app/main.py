@@ -111,6 +111,7 @@ from app.services.contact_sheet import ContactSheetError, ContactSheetService
 from app.services.model_probe import probe_profile
 from app.services.marketing import MarketingReadinessService
 from app.services.marketing_audit import MarketingAuditError, MarketingVideoAudit
+from app.services.brand_video import BrandVideoError, BrandVideoService
 from app.services.series_transfer import SeriesTransferService
 from app.services.novels import NovelError, NovelService
 from app.services.video_assembly import VideoAssemblyError, VideoAssemblyService
@@ -427,6 +428,10 @@ def create_app(
         lipsync=LocalLipSyncRenderer(LipSyncConfig.from_env()),
         default_mode="native",
     )
+    # 一键品牌片：复用默认视频模型（AI 星火 Grok）的原生画面与音轨
+    brand_video = BrandVideoService(
+        store, assets, video_provider or _performance_video_provider(current_settings, assets)
+    )
     reviews = ReviewService(store)
     storyboard_canvas = StoryboardCanvasService(store)
     product_demo = ProductDemoService(store, media_path)
@@ -495,6 +500,7 @@ def create_app(
     application.state.video_assembly = video_assembly
     application.state.narration = narration
     application.state.talking_head = talking_head
+    application.state.brand_video = brand_video
     application.state.voice_profiles = voice_profiles
     application.state.voice_clone_provider = voice_clone_provider
     application.state.bgm = bgm
@@ -1836,6 +1842,26 @@ def create_app(
         try:
             result = run(talking_head.render, project_id, payload.voice_id, mode=payload.mode)
         except TalkingHeadError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        return {**result, "project": decorate_project(run(workflow.get_project, project_id))}
+
+    @application.get("/api/projects/{project_id}/brand-video/gate")
+    def brand_video_gate(project_id: str) -> dict:
+        """一键品牌片生成前检查：只读门禁，不调用任何付费模型。"""
+        project = run(workflow.get_project, project_id)
+        if not project:
+            raise HTTPException(status_code=404, detail="找不到这个项目。")
+        return BrandVideoService.gate(project)
+
+    @application.post("/api/projects/{project_id}/brand-video/render")
+    def render_brand_video(project_id: str, request: Request) -> dict:
+        """一键品牌片：逐镜用 AI 星火生成原生画面与音轨，烧字幕后拼接。"""
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="品牌片生成仅允许从本机工作台发起。")
+        try:
+            result = run(brand_video.render, project_id)
+        except BrandVideoError as error:
             raise HTTPException(status_code=error.status_code, detail=str(error)) from error
         return {**result, "project": decorate_project(run(workflow.get_project, project_id))}
 

@@ -15,6 +15,7 @@ const state = {
   activeNovelId: null,
   renderOrderProjectId: null,
   renderOrderDraft: [],
+  brandVideoGate: null,
   selectedSeriesId: null,
   project: null,
   viewStage: null,
@@ -2321,6 +2322,56 @@ const MARKETING_READINESS_LABELS = {
   final_video_not_ready: "完成最终视频",
 };
 
+function renderBrandVideoPanel(project) {
+  if (project.track !== "marketing") return "";
+  const output = project.workflow?.video?.brand_video || null;
+  const finalUrl = output?.asset_url ? safeMediaUrl(output.asset_url) : "";
+  const shots = Array.isArray(project.workflow?.video?.shots) ? project.workflow.video.shots : [];
+  const ready = project.marketing_readiness?.ready === true;
+  const gate = state.brandVideoGate || null;
+  const gateBlockers = (gate?.blocking || []).map(
+    (key) => MARKETING_READINESS_LABELS[key] || key,
+  );
+  return `<section class="talking-head-panel brand-video-panel" aria-labelledby="brand-video-panel-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">AI 星火 · 一键品牌片</p><h3 id="brand-video-panel-title">${output ? "品牌片已生成" : "一键生成品牌宣传片"}</h3></div><span>${output ? "已有成片" : "等待生成"}</span></div>
+    <div class="talking-head-panel-body">
+      <div class="talking-head-controls">
+        <p class="form-note">按已确认的镜头任务逐镜生成：AI 星火一次产出产品 / 场景画面、原生声音与字幕，再自动拼接。不另做 TTS，也不伪造产品界面；结尾只落一个 CTA。</p>
+        ${shots.length ? `<p class="form-note">检测到 ${shots.length} 个镜头任务；生成前会再检查品牌资料、真实演示与已确认分镜。</p>` : '<p class="form-note">还没有镜头任务，请先在下面的创作步骤里完成脚本、分镜与镜头任务，再回来一键出片。</p>'}
+        ${gateBlockers.length ? `<p class="form-note">尚未满足生成条件：${escapeHTML(gateBlockers.join("、"))}。</p>` : ""}
+        <button class="button button-primary" id="render-brand-video" type="button" ${shots.length ? "" : "disabled"}>${output ? "重新生成品牌片" : "一键生成品牌片"}<span aria-hidden="true"> ↗</span></button>
+        <div id="brand-video-render-status" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${escapeHTML(finalUrl)}" aria-label="品牌宣传片成片"></video>
+      <p>${escapeHTML(String(output.provider || "AI 星火"))} · ${escapeHTML(String(output.segment_count ?? output.shot_count ?? 0))} 段${output.cached_segments ? ` · 复用 ${escapeHTML(String(output.cached_segments))} 段缓存` : ""} · ${escapeHTML(String(output.narration_seconds ?? ""))} 秒${output.simulated ? " · 仅链路验收，不可发布" : ""}</p>
+      <p class="form-note">${escapeHTML(output.quality_note || "")}</p></div>` : ""}
+  </section>`;
+}
+
+async function renderBrandVideo() {
+  const button = workspace.querySelector("#render-brand-video");
+  const status = workspace.querySelector("#brand-video-render-status");
+  if (button) { button.disabled = true; button.textContent = "正在逐镜生成（可能数分钟）…"; }
+  if (status) status.textContent = "逐镜生成中，请勿关闭页面…";
+  try {
+    const result = await api(`/api/projects/${encodeURIComponent(state.project.id)}/brand-video/render`, {
+      method: "POST", headers: { "Origin": window.location.origin },
+    });
+    state.project = result.project || state.project;
+    showNotice("品牌宣传片已生成，请播放复核后再提交人工验收。", false);
+    renderProject();
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    showNotice(error.message, true);
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.innerHTML = '重新生成品牌片<span aria-hidden="true"> ↗</span>';
+    }
+  }
+}
+
 function renderMarketingReadiness(project) {
   const readiness = project.marketing_readiness;
   if (project.track !== "marketing" || !readiness) return "";
@@ -2633,6 +2684,7 @@ function renderProject() {
         <button class="button button-subtle" type="button" data-open-storyboard-canvas>打开手工分镜画布</button></div>
     </div>
     ${renderMarketingReadiness(project)}
+    ${renderBrandVideoPanel(project)}
     ${renderTalkingHeadPanel(project)}
     ${renderProductDemoEditor(project)}
     ${renderProjectBrandKitControl(project)}
@@ -2761,6 +2813,7 @@ function renderProject() {
     renderProject();
   });
   workspace.querySelector("#render-talking-head")?.addEventListener("click", renderTalkingHeadVideo);
+  workspace.querySelector("#render-brand-video")?.addEventListener("click", renderBrandVideo);
   workspace.querySelector("#run-marketing-audit")?.addEventListener("click", runMarketingAudit);
   workspace.querySelector("#auto-finalize-marketing")?.addEventListener("click", autoFinalizeMarketingVideo);
   workspace.querySelector("#generate-narration")?.addEventListener("click", generateNarrationAudio);
@@ -5355,6 +5408,14 @@ async function openProject(projectId) {
       }
     }
     state.viewStage = state.project.active_stage;
+    state.brandVideoGate = null;
+    if (state.project.track === "marketing" && state.project.mode === "workflow") {
+      try {
+        state.brandVideoGate = await api(`/api/projects/${encodeURIComponent(projectId)}/brand-video/gate`);
+      } catch (error) {
+        console.warn("Unable to load brand video gate", error);
+      }
+    }
     showNotice("");
     renderProjects();
     await openChat();
