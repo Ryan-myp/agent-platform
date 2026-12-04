@@ -62,6 +62,46 @@ def test_create_project_rejects_unknown_track(client: TestClient):
     assert response.status_code == 422
 
 
+def test_upload_talking_head_portrait(client: TestClient):
+    """工作台上传出镜人像后，项目应持久保存 portrait_asset_url。"""
+    project = client.post(
+        "/api/projects",
+        json={"track": "talking_head", "business": "AI 科普", "product": "口播",
+              "audience": "大众", "duration_seconds": 20},
+    ).json()
+    pid = project["id"]
+    response = client.post(
+        f"/api/projects/{pid}/talking-head/portrait",
+        files={"file": ("portrait.png", _png_bytes(), "image/png")},
+        headers={"Origin": "http://testserver"},
+    )
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["portrait_asset_url"].endswith(".png")
+    assert payload["project"]["portrait_asset_url"] == payload["portrait_asset_url"]
+    stored = client.app.state.workflow.store.get(pid)
+    assert stored["portrait_asset_url"] == payload["portrait_asset_url"]
+
+
+def test_upload_talking_head_portrait_guards(client: TestClient):
+    """人像上传必须是本机同源请求，且只接受真实图片字节。"""
+    project = client.post(
+        "/api/projects",
+        json={"track": "talking_head", "business": "AI 科普", "product": "口播",
+              "audience": "大众", "duration_seconds": 20},
+    ).json()
+    url = f"/api/projects/{project['id']}/talking-head/portrait"
+    assert client.post(
+        url, files={"file": ("p.png", _png_bytes(), "image/png")},
+        headers={"Origin": "http://evil.example"},
+    ).status_code == 403
+    bad = client.post(
+        url, files={"file": ("p.png", b"not-an-image", "image/png")},
+        headers={"Origin": "http://testserver"},
+    )
+    assert bad.status_code == 415
+
+
 def test_voice_profile_clone_and_list(client: TestClient):
     # 未配置火山 → 本地兜底，档案标 simulated
     response = client.post(

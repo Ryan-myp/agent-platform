@@ -23,6 +23,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import shutil
@@ -179,6 +180,7 @@ class TalkingHeadService:
         ffmpeg_path: str | None = None,
         runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
         default_mode: str = "hybrid",
+        native_cache_dir: Path | None = None,
     ):
         self.store = store
         self.assets = assets
@@ -190,6 +192,41 @@ class TalkingHeadService:
         self.ffmpeg_path = ffmpeg_path
         self.runner = runner
         self.default_mode = default_mode if default_mode in {"native", "hybrid"} else "hybrid"
+        # 原生切片是付费任务：缓存已成功的片段，后面某段失败时重跑不会重复扣费。
+        database_path = Path(store.database_path)
+        self.native_cache_dir = native_cache_dir or (
+            database_path.parent / "talking-head-cache"
+            if str(database_path) != ":memory:" else None
+        )
+        if self.native_cache_dir is not None:
+            self.native_cache_dir.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _native_cache_key(portrait: bytes, spoken: str, screen_text: str,
+                          seconds: int, model_id: str = "") -> str:
+        """同一人像、台词、字幕、时长与模型 → 同一个可复用片段。"""
+        digest = hashlib.sha256()
+        digest.update(hashlib.sha256(portrait).digest())
+        for part in (spoken, screen_text, str(seconds), model_id):
+            encoded = part.encode("utf-8")
+            digest.update(len(encoded).to_bytes(8, "big"))
+            digest.update(encoded)
+        return digest.hexdigest()
+
+    def _native_cached_clip(self, key: str) -> Path | None:
+        if self.native_cache_dir is None:
+            return None
+        candidate = self.native_cache_dir / f"{key}.mp4"
+        return candidate if candidate.is_file() and candidate.stat().st_size > 1024 else None
+
+    def _remember_native_clip(self, key: str, clip: Path) -> None:
+        if self.native_cache_dir is None:
+            return
+        target = self.native_cache_dir / f"{key}.mp4"
+        try:
+            target.write_bytes(clip.read_bytes())
+        except OSError:
+            pass  # 缓存失败不影响本次出片
 
     # ---------- 读取与校验 ----------
 
@@ -658,6 +695,9 @@ class TalkingHeadService:
             )
         clips: list[Path] = []
         burned_subtitles = False
+        cached_segments = 0
+        profile = getattr(provider, "profile", None)
+        model_id = str(getattr(profile, "model_id", "") or "")
         with tempfile.TemporaryDirectory(prefix="talking-head-native-") as tmp:
             workdir = Path(tmp)
             index = 0
@@ -669,6 +709,18 @@ class TalkingHeadService:
                         min(NATIVE_MAX_SECONDS,
                             math.ceil(len(spoken) / NATIVE_CHARS_PER_SECOND)),
                     )
+                    key = self._native_cache_key(
+                        portrait, spoken, segment.screen_text, seconds, model_id
+                    )
+                    cached = self._native_cached_clip(key)
+                    if cached is not None:
+                        clip = workdir / f"native-{index:02d}.mp4"
+                        clip.write_bytes(cached.read_bytes())
+                        cached_segments += 1
+                        if segment.screen_text:
+                            burned_subtitles = True
+                        clips.append(clip)
+                        continue
                     clip = self._render_segment_native(
                         portrait, portrait_suffix, spoken, segment.screen_text,
                         seconds, workdir, index,
@@ -679,6 +731,7 @@ class TalkingHeadService:
                             clip, segment.screen_text, workdir, index, crf=16
                         )
                         burned_subtitles = True
+                    self._remember_native_clip(key, clip)
                     clips.append(clip)
             if not clips:
                 raise TalkingHeadError("没有可生成的口播切片。", 422)
@@ -692,6 +745,7 @@ class TalkingHeadService:
             "mode": "native",
             "segment_count": len(segments),
             "native_segments": len(clips),
+            "native_cached_segments": cached_segments,
             "lip_sync": True,
             "simulated": False,
             "omnihuman_segments": 0,

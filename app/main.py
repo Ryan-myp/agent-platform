@@ -1792,6 +1792,41 @@ def create_app(
             raise HTTPException(status_code=404, detail="找不到这个音色档案。")
         return {"deleted": voice_id}
 
+    @application.post("/api/projects/{project_id}/talking-head/portrait")
+    async def upload_talking_head_portrait(project_id: str, request: Request,
+                                           file: UploadFile = File(...)) -> dict:
+        """上传口播出镜人像，写入项目的 portrait_asset_url。"""
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="出镜人像上传仅允许从本机工作台发起。")
+        project = run(workflow.get_project, project_id)
+        if not project:
+            raise HTTPException(status_code=404, detail="找不到这个项目。")
+        try:
+            content = await file.read(20 * 1024 * 1024 + 1)
+        finally:
+            await file.close()
+        if not content:
+            raise HTTPException(status_code=422, detail="不能上传空图片。")
+        if len(content) > 20 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="出镜人像不能超过 20 MiB。")
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            suffix = ".png"
+        elif content.startswith(b"\xff\xd8\xff"):
+            suffix = ".jpg"
+        elif len(content) >= 12 and content[:4] == b"RIFF" and content[8:12] == b"WEBP":
+            suffix = ".webp"
+        else:
+            raise HTTPException(status_code=415, detail="仅支持 PNG、JPEG 或 WebP 人像图片。")
+        portrait_url = assets.save(content, suffix)
+        project["portrait_asset_url"] = portrait_url
+        project["updated_at"] = datetime.now(timezone.utc).isoformat()
+        workflow.store.save(project)
+        return {
+            "portrait_asset_url": portrait_url,
+            "project": decorate_project(run(workflow.get_project, project_id)),
+        }
+
     @application.post("/api/projects/{project_id}/talking-head/render")
     def render_talking_head(project_id: str, request: Request,
                             payload: TalkingHeadRenderRequest) -> dict:

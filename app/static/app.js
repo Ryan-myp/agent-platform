@@ -505,6 +505,22 @@ const TRACK_SETUP_COPY = {
       style: "真实、清晰、有记忆点",
     },
   },
+  talking_head: {
+    business: "你的账号 / 身份定位是什么？",
+    product: "这期要讲什么 AI 科普话题？",
+    audience: "希望谁听完、听完能做什么？",
+    platform: "发布平台",
+    duration: "目标时长（秒）",
+    style: "出镜与讲解风格",
+    note: "创建后进入 AI 口播工作台：先上传出镜人像，再生成口播稿；默认用视频模型原生画面与声音，一段段生成后拼接。媒体生成只会在你明确触发时调用。",
+    defaults: { platform: "抖音 / 视频号 / Reels", style: "真人半身出镜，像周鸿祎式第一人称口语讲解" },
+    placeholders: {
+      business: "例如：做 AI 工具科普的个人账号",
+      product: "例如：为什么同一个问题换个问法，大模型答案差这么多",
+      audience: "例如：想用 AI 但不知道从哪下手的职场人",
+      style: "例如：真人半身出镜，口语化、有观点、不念稿",
+    },
+  },
   drama: {
     business: "故事背景 / 核心设定是什么？",
     product: "作品 / 项目名称",
@@ -588,6 +604,7 @@ function renderWorkflowSetup() {
           <select name="track" id="project-track">
             <option value="marketing">品牌营销视频</option>
             <option value="drama">短剧 / 漫剧</option>
+            <option value="talking_head">AI 口播 · 真人出镜讲解</option>
           </select>
         </label>
         <div class="form-row">
@@ -2193,6 +2210,106 @@ function renderProjectBrandKitControl(project) {
   </section>`;
 }
 
+async function ensureTalkingHeadVoices() {
+  if (Array.isArray(state.voiceProfiles)) return state.voiceProfiles;
+  const payload = await api("/api/voice-profiles");
+  state.voiceProfiles = Array.isArray(payload?.profiles) ? payload.profiles : [];
+  return state.voiceProfiles;
+}
+
+function renderTalkingHeadPanel(project) {
+  if (project.track !== "talking_head") return "";
+  const portraitUrl = project.portrait_asset_url ? safeMediaUrl(project.portrait_asset_url) : "";
+  const output = project.workflow?.video?.talking_head_output || null;
+  const finalUrl = output?.asset_url ? safeMediaUrl(output.asset_url) : "";
+  const mode = state.talkingHeadMode || "native";
+  const voices = Array.isArray(state.voiceProfiles) ? state.voiceProfiles : [];
+  const voiceOptions = voices.length
+    ? voices.map((item) => `<option value="${escapeHTML(item.voice_id)}">${escapeHTML(item.name || item.voice_id)}</option>`).join("")
+    : '<option value="">暂无音色档案</option>';
+  return `<section class="talking-head-panel" aria-labelledby="talking-head-panel-title">
+    <div class="scene-plan-heading"><div><p class="section-kicker">AI 口播 · 真人出镜</p><h3 id="talking-head-panel-title">${portraitUrl ? "出镜人像已就绪" : "先上传出镜人像"}</h3></div><span>${output ? "已有成片" : "等待生成"}</span></div>
+    <div class="talking-head-panel-body">
+      <div class="talking-head-portrait">
+        ${portraitUrl ? `<img src="${escapeHTML(portraitUrl)}" alt="当前出镜人像" />` : '<div class="talking-head-portrait-empty">未上传人像</div>'}
+        <label class="button button-subtle" for="talking-head-portrait-file">${portraitUrl ? "更换人像" : "上传正脸照"}</label>
+        <input id="talking-head-portrait-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+      </div>
+      <div class="talking-head-controls">
+        <label for="talking-head-mode">出片模式<select id="talking-head-mode">
+          <option value="native" ${mode === "native" ? "selected" : ""}>原生文生视频（画面 + 声音一次生成，推荐）</option>
+          <option value="hybrid" ${mode === "hybrid" ? "selected" : ""}>克隆音色 + 本地唇形（可指定音色，嘴部会发软）</option>
+        </select></label>
+        ${mode === "hybrid" ? `<label for="talking-head-voice">克隆音色<select id="talking-head-voice">${voiceOptions}</select></label>` : ""}
+        <p class="form-note">${mode === "native"
+          ? "每段台词交给视频模型生成原生画面、声音和口型，不做后期贴嘴；音色是模型原生音色，多段之间人物可能有轻微漂移。"
+          : "先合成克隆配音，再用本地 Wav2Lip 逐帧贴嘴；能用自己的声音，但嘴部清晰度受 96×96 模型上限影响。"}</p>
+        ${Array.isArray(project.workflow?.video?.shots) && project.workflow.video.shots.length
+          ? "" : '<p class="form-note">还没有口播分镜，请先在下面的创作步骤里生成脚本与分镜，再回来出片。</p>'}
+        <button class="button button-primary" id="render-talking-head" type="button" ${portraitUrl ? "" : "disabled"}>${output ? "重新生成口播视频" : "生成口播视频"}<span aria-hidden="true"> ↗</span></button>
+        <div id="talking-head-render-status" role="status" aria-live="polite"></div>
+      </div>
+    </div>
+    ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${escapeHTML(finalUrl)}" aria-label="口播成片"></video>
+      <p>${output.mode === "hybrid" ? "克隆音色 + 本地唇形" : "原生文生视频"} · ${escapeHTML(String(output.native_segments ?? output.lipsync_segments ?? output.segment_count ?? 0))} 段${output.native_cached_segments ? ` · 复用 ${escapeHTML(String(output.native_cached_segments))} 段缓存` : ""} · ${escapeHTML(String(output.narration_seconds ?? ""))} 秒${output.simulated ? " · 仅链路验收，不可发布" : ""}</p>
+      <p class="form-note">${escapeHTML(output.quality_note || output.lipsync_notes?.join("；") || "")}</p></div>` : ""}
+  </section>`;
+}
+
+async function uploadTalkingHeadPortrait(input) {
+  const file = input?.files?.[0];
+  if (!file) return;
+  const status = workspace.querySelector("#talking-head-render-status");
+  if (status) status.textContent = "正在上传出镜人像…";
+  try {
+    const formData = new FormData();
+    formData.append("file", file);
+    const response = await fetch(`/api/projects/${encodeURIComponent(state.project.id)}/talking-head/portrait`, {
+      method: "POST", headers: { "Origin": window.location.origin }, body: formData,
+    });
+    const payload = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(payload.detail || `上传失败（${response.status}）`);
+    state.project = payload.project || state.project;
+    showNotice("出镜人像已保存。", false);
+    renderProject();
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    showNotice(error.message, true);
+  } finally {
+    input.value = "";
+  }
+}
+
+async function renderTalkingHeadVideo() {
+  const button = workspace.querySelector("#render-talking-head");
+  const status = workspace.querySelector("#talking-head-render-status");
+  if (button) { button.disabled = true; button.textContent = "正在生成（可能数分钟）…"; }
+  if (status) status.textContent = "逐段生成中，请勿关闭页面…";
+  try {
+    const payload = { mode: state.talkingHeadMode || "native" };
+    if (payload.mode === "hybrid") {
+      const voice = workspace.querySelector("#talking-head-voice")?.value;
+      if (!voice) throw new Error("hybrid 模式需要先克隆一个音色档案。");
+      payload.voice_id = voice;
+    }
+    const result = await api(`/api/projects/${encodeURIComponent(state.project.id)}/talking-head/render`, {
+      method: "POST", headers: { "Origin": window.location.origin },
+      body: JSON.stringify(payload),
+    });
+    state.project = result.project || state.project;
+    showNotice("口播视频已生成。", false);
+    renderProject();
+  } catch (error) {
+    if (status) status.textContent = error.message;
+    showNotice(error.message, true);
+  } finally {
+    if (button?.isConnected) {
+      button.disabled = false;
+      button.innerHTML = '重新生成口播视频<span aria-hidden="true"> ↗</span>';
+    }
+  }
+}
+
 const MARKETING_READINESS_LABELS = {
   missing_brand_kit: "关联品牌资料包",
   missing_facts: "填写已核实产品事实",
@@ -2482,7 +2599,9 @@ function renderProject() {
   const videoShots = Array.isArray(item.shots) ? item.shots : [];
   const generatedShotVideos = videoShots.filter((shot) => shot.video?.status === "ready").length;
   const legacyDurationSupported = Number(project.brief?.duration_seconds) >= 4 && Number(project.brief?.duration_seconds) <= 12;
-  const action = isVideo
+  const action = isVideo && project.track === "talking_head"
+    ? '<span class="footer-hint">出片请在上方「AI 口播 · 真人出镜」面板操作；这里逐镜素材仅作口播脚本参考。</span>'
+    : isVideo
     ? videoShots.length
       ? `<span class="approved-badge">${generatedShotVideos === videoShots.length ? "✓ 所有镜头片段已生成（未合并）" : `${generatedShotVideos} / ${videoShots.length} 段已生成`}</span>`
       : item.asset_url
@@ -2504,7 +2623,7 @@ function renderProject() {
 
   workspace.innerHTML = `
     <div class="project-heading">
-      <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : "品牌营销视频")} · ${escapeHTML(project.brief.platform)} · ${escapeHTML(project.brief.duration_seconds)} 秒</p>
+      <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : project.track === "talking_head" ? "AI 口播 · 真人出镜" : "品牌营销视频")} · ${escapeHTML(project.brief.platform)} · ${escapeHTML(project.brief.duration_seconds)} 秒</p>
         <h1>${escapeHTML(project.title)}</h1>
         ${project.series_id ? `<p class="project-series-note">EP${String(project.episode_number || 0).padStart(2, "0")} · ${escapeHTML(linkedSeries?.title || "所属故事系列")}</p>` : ""}
         <p class="project-description">${escapeHTML(project.brief.business)} · 面向 ${escapeHTML(project.brief.audience)}</p></div>
@@ -2514,6 +2633,7 @@ function renderProject() {
         <button class="button button-subtle" type="button" data-open-storyboard-canvas>打开手工分镜画布</button></div>
     </div>
     ${renderMarketingReadiness(project)}
+    ${renderTalkingHeadPanel(project)}
     ${renderProductDemoEditor(project)}
     ${renderProjectBrandKitControl(project)}
     <nav class="stage-rail" aria-label="创作步骤">${stepButtons}</nav>
@@ -2632,6 +2752,15 @@ function renderProject() {
   workspace.querySelector("#save-assembly-settings")?.addEventListener("click", saveAssemblySettings);
   workspace.querySelector("#build-contact-sheet")?.addEventListener("click", () => buildContactSheet());
   workspace.querySelector("#assemble-final-video")?.addEventListener("click", assembleFinalVideo);
+  workspace.querySelector("#talking-head-portrait-file")?.addEventListener("change", (event) => uploadTalkingHeadPortrait(event.target));
+  workspace.querySelector("#talking-head-mode")?.addEventListener("change", async (event) => {
+    state.talkingHeadMode = event.target.value;
+    if (state.talkingHeadMode === "hybrid") {
+      try { await ensureTalkingHeadVoices(); } catch (error) { showNotice(error.message, true); }
+    }
+    renderProject();
+  });
+  workspace.querySelector("#render-talking-head")?.addEventListener("click", renderTalkingHeadVideo);
   workspace.querySelector("#run-marketing-audit")?.addEventListener("click", runMarketingAudit);
   workspace.querySelector("#auto-finalize-marketing")?.addEventListener("click", autoFinalizeMarketingVideo);
   workspace.querySelector("#generate-narration")?.addEventListener("click", generateNarrationAudio);
@@ -2797,7 +2926,7 @@ function recordCardMarkup(project) {
   const completedStages = Object.values(project.workflow || {}).filter((item) => item.status === "approved").length
     + (videoShotStats(project).complete ? 1 : 0);
   const brief = project.brief || {};
-  const searchText = [project.track === "drama" ? "短剧 漫剧" : "品牌营销视频", project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
+  const searchText = [project.track === "drama" ? "短剧 漫剧" : project.track === "talking_head" ? "AI 口播 真人出镜" : "品牌营销视频", project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
   return `<article class="record-card" data-record-card data-complete="${status.complete}" data-search-text="${escapeHTML(searchText)}">
     <header class="record-card-heading">
       <label class="record-check" title="选择此项目"><input type="checkbox" data-select-record="${escapeHTML(project.id)}" aria-label="选择 ${escapeHTML(project.title || "未命名制作")}" ${recordSelection.has(project.id) ? "checked" : ""} /></label>

@@ -52,7 +52,10 @@
    prompt 固定形象锚点（同一张脸 / 发型 / 服装 / 背景 / 布光，不换人、不切镜）；
 4. **不做克隆 TTS、不跑 Wav2Lip**；只在文字层二次烧字幕（`-crf 16` 保清晰度，
    不碰人脸），再按顺序 `-c copy` 拼接；
-5. 无需 `voice_id`；生成失败明确报错，**不静默降级**到会糊嘴的 hybrid。
+5. 每个切片按「人像哈希 + 台词 + 字幕 + 时长 + 模型」缓存到数据库同级的
+   `talking-head-cache/`：后面某段提交失败时重跑只重试失败片段，不再为已成功
+   的片段重复付费；结果用 `native_cached_segments` 如实标注命中数；
+6. 无需 `voice_id`；生成失败明确报错，**不静默降级**到会糊嘴的 hybrid。
 
 **B. `hybrid`（可选，克隆音色 + 后期唇形）**
 1. 逐段用克隆音色 TTS 合成配音；
@@ -97,6 +100,17 @@ API：`POST /api/projects/{id}/talking-head/render`，`mode` 可显式覆盖默�
   `mouth_window` / `ref_mode` / `detect_interval` / `speech_frames` 等诊断字段。
 - Wav2Lip 权重为**非商用研究许可**；当前本地方案用于效果验证，客户商用交付前需换授权模型。
 
+### 5. 工作台入口（前端）
+- 创建项目时「创作类型」选择 **AI 口播 · 真人出镜讲解**，进入口播项目。
+- 项目页顶部的「AI 口播 · 真人出镜」面板：
+  - 上传正脸照（PNG/JPEG/WebP，≤20 MiB），保存到项目 `portrait_asset_url`；
+  - 选择出片模式：默认 `native`（原生文生视频），`hybrid` 需先克隆音色档案；
+  - 点「生成口播视频」，逐段生成后烧字幕并拼接，成片直接在面板内预览。
+- 生成前仍需先在创作步骤里确认脚本与分镜；没有镜头任务时接口返回 409，
+  面板会提示先补齐。写操作（人像上传、出片、音色克隆/删除）均限制本机同源请求。
+- 对应接口：`POST /api/projects/{id}/talking-head/portrait`、
+  `POST /api/projects/{id}/talking-head/render`、`GET /api/voice-profiles`。
+
 ## 三、安全与成本边界（沿用现有约定）
 
 - API Key 独立存 `model-credentials.json`，不进数据库/日志。
@@ -134,7 +148,7 @@ API：`POST /api/projects/{id}/talking-head/render`，`mode` 可显式覆盖默�
   覆盖。画质对照：同一帧嘴部拉普拉斯方差 Grok 原生嘴 **235.4**、后期贴嘴 **144.3**
   （约 1.6 倍）；并排抽帧可见原生唇纹/胡茬锐利，贴嘴版唇部发糊。
 - **真实生成受阻（供应商侧，待恢复）**：当前令牌 `GET /v1/models` 只授权
-  `grok-imagine-video-T`，默认 H 模型提交返回 HTTP 502；换 T + xai 端点仍 502。
+  `grok-imagine-video-T`，默认 H 模型提交返回 HTTP 502；换 T + xai 端点、T + 官方端点均仍 502。
   只读探测证明端点健康（缺 prompt 返回 400、非法 duration 返回 400），
   502 出在参数校验通过后的上游生成环节，不是请求构造问题。按「提交结果不确定时
   不自动重试」约定，未继续重复提交付费任务，A 路线真实成片待供应商恢复后补跑。

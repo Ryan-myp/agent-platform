@@ -769,6 +769,48 @@ def test_native_render_uses_model_audio_without_tts(tmp_path: Path):
         assert 5 <= call["duration_seconds"] <= 15
 
 
+def test_native_slices_are_cached_and_reused_on_failure(tmp_path: Path):
+    """前面切片成功后应缓存；后续供应商失败时重跑不再重复提交付费任务。"""
+    def _fat_runner(cmd, **kwargs):
+        out = str(cmd[-1])
+        if "ffprobe" in str(cmd[0]):
+            return subprocess.CompletedProcess(cmd, 0, stdout="3.0\n", stderr="")
+        if out.endswith(".mp4"):
+            Path(out).write_bytes(b"NATIVE_MP4" * 300)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    first = StubPerformance()
+    service, project = _service_with_portrait(
+        tmp_path, performance_provider=first, default_mode="native", runner=_fat_runner,
+    )
+    service._download = lambda url, target: target.write_bytes(b"NATIVE_MP4" * 300)
+    first_result = service.render(project["id"])
+    assert first_result["native_cached_segments"] == 0
+    assert len(first.calls) == 2
+
+    # 同一项目重跑时供应商全部失败，但缓存命中应正常出片且不再提交
+    second = StubPerformance(fail=True)
+    retry = TalkingHeadService(
+        service.store, service.assets, FakeVoiceProvider(),
+        performance_provider=second, default_mode="native", runner=_fat_runner,
+        ffmpeg_path=service.ffmpeg_path,
+    )
+    retry._download = lambda url, target: target.write_bytes(b"NATIVE_MP4" * 300)
+    result = retry.render(project["id"])
+    assert result["native_cached_segments"] == 2
+    assert result["native_segments"] == 2
+    assert second.calls == []
+
+
+def test_native_cache_key_changes_with_inputs():
+    portrait = b"portrait-bytes"
+    base = TalkingHeadService._native_cache_key(portrait, "台词 A", "字幕", 6, "model-T")
+    assert TalkingHeadService._native_cache_key(portrait, "台词 A", "字幕", 6, "model-T") == base
+    assert TalkingHeadService._native_cache_key(portrait, "台词 B", "字幕", 6, "model-T") != base
+    assert TalkingHeadService._native_cache_key(portrait, "台词 A", "字幕", 7, "model-T") != base
+    assert TalkingHeadService._native_cache_key(b"other", "台词 A", "字幕", 6, "model-T") != base
+
+
 def test_native_render_requires_video_provider(tmp_path: Path):
     """没有视频模型凭据时明确报错，而不是悄悄退回会糊嘴的 hybrid。"""
     service, project = _service_with_portrait(tmp_path, default_mode="native")
