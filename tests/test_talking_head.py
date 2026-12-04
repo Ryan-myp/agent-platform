@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import shutil
 import subprocess
@@ -809,6 +810,64 @@ def test_native_cache_key_changes_with_inputs():
     assert TalkingHeadService._native_cache_key(portrait, "台词 B", "字幕", 6, "model-T") != base
     assert TalkingHeadService._native_cache_key(portrait, "台词 A", "字幕", 7, "model-T") != base
     assert TalkingHeadService._native_cache_key(b"other", "台词 A", "字幕", 6, "model-T") != base
+
+
+def test_dialogue_lines_split_on_pauses_within_char_limit():
+    lines = TalkingHeadService._split_dialogue_lines(
+        "很多人以为，AI 科普最难的是把模型讲清楚。其实真正难的是，让听众听完就知道下一步做什么。"
+    )
+    assert lines
+    assert all(len(line) <= 18 for line in lines)
+    assert "".join(lines).replace(" ", "") == (
+        "很多人以为，AI科普最难的是把模型讲清楚。其实真正难的是，让听众听完就知道下一步做什么。"
+    ).replace(" ", "")
+    assert TalkingHeadService._split_dialogue_lines("   ") == []
+
+
+def test_dialogue_subtitle_filter_distributes_time_by_length(tmp_path: Path):
+    text = "第一行短。第二行是一句明显更长一些的台词，用于验证时长按字数分配。"
+    expression = TalkingHeadService._dialogue_subtitle_filter(
+        text, 12.0, tmp_path, prefix="s01"
+    )
+    assert expression
+    assert expression.count("drawtext=") == len(TalkingHeadService._split_dialogue_lines(text))
+    assert "enable='between(t,0.000," in expression
+    assert "y=h*0.80" in expression
+    assert "fontcolor=white" in expression
+    assert (tmp_path / "s01-00.txt").read_text(encoding="utf-8")
+
+    # 空台词 / 零时长不产生滤镜，不影响出片
+    assert TalkingHeadService._dialogue_subtitle_filter("   ", 12.0, tmp_path) is None
+    assert TalkingHeadService._dialogue_subtitle_filter("有台词", 0.0, tmp_path) is None
+
+
+def test_native_burn_subtitles_combines_headline_and_dialogue(tmp_path: Path):
+    captured: dict[str, object] = {}
+
+    def _runner(cmd, **kwargs):
+        captured["cmd"] = cmd
+        out = str(cmd[-1])
+        if "ffprobe" in str(cmd[0]):
+            return subprocess.CompletedProcess(cmd, 0, stdout="8.0\n", stderr="")
+        Path(out).write_bytes(b"SUBTITLED" * 200)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    service, _ = _service_with_portrait(tmp_path, runner=_runner)
+    clip = tmp_path / "segment.mp4"
+    clip.write_bytes(b"RAW" * 200)
+    output = service._burn_native_subtitles(
+        clip, "第一行。第二行台词更长一些。", tmp_path, 1, headline="要点字幕"
+    )
+    assert output != clip
+    vf = captured["cmd"][captured["cmd"].index("-vf") + 1]
+    assert "y=h*0.10" in vf  # 顶部要点
+    assert "y=h*0.80" in vf  # 底部逐句台词
+    assert "between(t," in vf
+
+
+def test_native_cache_key_changes_with_subtitle_version():
+    base = TalkingHeadService._native_cache_key(b"portrait", "台词", "字幕", 6, "model")
+    assert base != hashlib.sha256(b"portrait" + "台词字幕6model".encode()).hexdigest()
 
 
 def test_native_render_requires_video_provider(tmp_path: Path):

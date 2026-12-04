@@ -41,6 +41,9 @@ from app.store import ProjectStore
 NATIVE_MIN_SECONDS = 5
 NATIVE_MAX_SECONDS = 15
 NATIVE_CHARS_PER_SECOND = 4.5
+# 字幕排版逻辑变更时递增，让旧缓存片段（没有逐句台词字幕）自动失效。
+NATIVE_CACHE_VERSION = "sub-v2"
+NATIVE_SUBTITLE_MAX_CHARS = 18
 
 
 class TalkingHeadError(RuntimeError):
@@ -207,7 +210,7 @@ class TalkingHeadService:
         """同一人像、台词、字幕、时长与模型 → 同一个可复用片段。"""
         digest = hashlib.sha256()
         digest.update(hashlib.sha256(portrait).digest())
-        for part in (spoken, screen_text, str(seconds), model_id):
+        for part in (NATIVE_CACHE_VERSION, spoken, screen_text, str(seconds), model_id):
             encoded = part.encode("utf-8")
             digest.update(len(encoded).to_bytes(8, "big"))
             digest.update(encoded)
@@ -330,6 +333,131 @@ class TalkingHeadService:
             f"x=(w-text_w)/2:y=h*0.10:"
             f"box=1:boxcolor=black@0.45:boxborderw={border}"
         )
+
+    @staticmethod
+    def _split_dialogue_lines(text: str) -> list[str]:
+        """把台词切成适合逐句上屏的短行：先按句读，再按字数上限切。
+
+        中文阅读习惯是每行不超过约 16 字，太长会挤在竖屏底部看不清；
+        按标点优先切，能让字幕落在自然停顿处。
+        """
+        import re
+
+        clean = " ".join((text or "").split())
+        if not clean:
+            return []
+        parts = [p.strip() for p in re.split(r"(?<=[。！？；!?;，,、])", clean) if p.strip()]
+        lines: list[str] = []
+        for part in parts:
+            while len(part) > NATIVE_SUBTITLE_MAX_CHARS:
+                limit = NATIVE_SUBTITLE_MAX_CHARS
+                # 优先在窗口靠后的标点断行；没有标点时把剩余长度摊匀，
+                # 避免留下「楚。」这种两三个字的碎尾行。
+                punct = max(
+                    (part.rfind(mark, 0, limit + 1) for mark in "，、；"),
+                    default=-1,
+                )
+                if punct >= limit // 2:
+                    cut = punct + 1
+                else:
+                    cut = limit
+                    # 没有标点时，优先在「把/的/是/在/和」等虚词之后断，
+                    # 读起来比硬劈一个双音节词自然；否则再摊匀避免碎尾行。
+                    natural = max(
+                        (part.rfind(mark, 0, limit) for mark in "把的是在和让向从对"),
+                        default=-1,
+                    )
+                    if natural >= limit // 2:
+                        cut = natural + 1
+                    else:
+                        remainder = len(part) - cut
+                        if remainder < limit // 2:
+                            cut = math.ceil(len(part) / 2)
+                lines.append(part[:cut].strip())
+                part = part[cut:].strip()
+            if part:
+                lines.append(part)
+        return lines
+
+    @classmethod
+    def _dialogue_subtitle_filter(
+        cls, text: str, duration: float, workdir: Path, *, width: int = 1080,
+        height: int = 1920, prefix: str = "dialogue",
+    ) -> str | None:
+        """按字数比例把逐句字幕铺到片段时长上，返回 drawtext 滤镜链。
+
+        每句按自身字数占比分配显示区间，并用 enable='between(t,...)' 只在
+        该区间出现。时长用片段真实时长（不是请求的秒数），因为模型实际
+        生成长度可能超过请求值；没有台词或字体时返回 None，不影响出片。
+        """
+        lines = cls._split_dialogue_lines(text)
+        font = cls._font_path()
+        if not lines or not font or duration <= 0:
+            return None
+
+        weights = [max(1, len(line)) for line in lines]
+        total = sum(weights)
+        size = max(28, min(42, round(height * 0.020 / 2) * 2))
+        border = max(5, size // 6)
+
+        def esc(value: str) -> str:
+            return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
+
+        filters: list[str] = []
+        cursor = 0.0
+        for index, (line, weight) in enumerate(zip(lines, weights)):
+            span = duration * weight / total
+            start = cursor
+            end = min(duration, cursor + span)
+            cursor = end
+            handle = workdir / f"{prefix}-{index:02d}.txt"
+            handle.write_text(line, encoding="utf-8")
+            filters.append(
+                f"drawtext=fontfile='{esc(font)}':textfile='{esc(str(handle))}':"
+                f"fontcolor=white:fontsize={size}:"
+                f"x=(w-text_w)/2:y=h*0.80:"
+                f"box=1:boxcolor=black@0.5:boxborderw={border}:"
+                f"enable='between(t,{start:.3f},{end:.3f})'"
+            )
+        return ",".join(filters)
+
+    def _burn_native_subtitles(
+        self, clip: Path, spoken: str, workdir: Path, index: int,
+        *, headline: str = "", crf: int = 16,
+    ) -> Path:
+        """native 片段烧字幕：顶部要点 + 底部逐句台词，一次转码。
+
+        台词字幕按片段真实时长铺开；要点字幕沿用原样。字幕是增强项，
+        失败时返回原片段，不让已付费生成的片段作废。
+        """
+        duration = self._probe_duration(clip)
+        expressions: list[str] = []
+        if headline:
+            top = self._drawtext_filter(headline, 1080, 1920, workdir)
+            if top:
+                expressions.append(top)
+        bottom = self._dialogue_subtitle_filter(
+            spoken, duration, workdir, prefix=f"dialogue-{index:02d}"
+        )
+        if bottom:
+            expressions.append(bottom)
+        if not expressions:
+            return clip
+        output = workdir / f"native-sub-{index:02d}.mp4"
+        cmd = [
+            self._find_ffmpeg(), "-hide_banner", "-nostdin", "-y", "-loglevel", "error",
+            "-i", str(clip),
+            "-vf", ",".join(expressions),
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
+            "-pix_fmt", "yuv420p", "-c:a", "copy", str(output),
+        ]
+        try:
+            result = self.runner(cmd, capture_output=True, text=True, timeout=300, check=False)
+        except (subprocess.SubprocessError, OSError):
+            return clip
+        if result.returncode != 0 or not output.exists() or output.stat().st_size == 0:
+            return clip
+        return output
 
     def _probe_duration(self, path: Path) -> float:
         ffmpeg = self._find_ffmpeg()
@@ -717,20 +845,19 @@ class TalkingHeadService:
                         clip = workdir / f"native-{index:02d}.mp4"
                         clip.write_bytes(cached.read_bytes())
                         cached_segments += 1
-                        if segment.screen_text:
-                            burned_subtitles = True
+                        burned_subtitles = True
                         clips.append(clip)
                         continue
                     clip = self._render_segment_native(
                         portrait, portrait_suffix, spoken, segment.screen_text,
                         seconds, workdir, index,
                     )
-                    if segment.screen_text:
-                        # 字幕是文字层，不碰人脸；高码率转码尽量保住原生清晰度。
-                        clip = self._burn_remote_subtitle(
-                            clip, segment.screen_text, workdir, index, crf=16
-                        )
-                        burned_subtitles = True
+                    # 字幕是文字层，不碰人脸；高码率转码尽量保住原生清晰度。
+                    clip = self._burn_native_subtitles(
+                        clip, spoken, workdir, index,
+                        headline=segment.screen_text, crf=16,
+                    )
+                    burned_subtitles = True
                     self._remember_native_clip(key, clip)
                     clips.append(clip)
             if not clips:
