@@ -32,9 +32,15 @@
 
 ## 供应商状态（2026-12-04）
 
-- H 模型此前可正常提交；当晚起持续返回 HTTP 409
-  `Unable to reserve video balance/quota or conflicting idempotency key`，
-  属供应商配额 / 幂等冲突，真实成片待供应商恢复后重试。
-- T 特惠模型此前因 `TTP-grok only outputs 720p` 参数冲突返回 502，恢复前不要用。
+- H 模型此前可正常提交；当晚起对 `duration >= 2` 持续返回 HTTP 409
+  `Unable to reserve video balance/quota or conflicting idempotency key`。
+  已诊断（2026-12-04 18:04）：账户余额 ¥38.02 充足（探测任务查询显示成功并正常计费，
+  `group=grok-video-saver`、`quota=280000`），故非余额问题；
+  同一 key 下 `duration=1` 能成功创建并跑完任务，`duration=2/3/4/5/6` 全部 409，
+  1.5 同样 409。结论：**上游只对极短时长放行，长任务的额度预留失败**，
+  属供应商侧限制，不是请求构造或本地代码问题。1 秒无法承载完整台词，不建议靠拼接绕开。
+- T 特惠模型仍双重故障：不传分辨率回 400 `TTP-grok only outputs 720p`，
+  传 `resolution=720p` 回 Cloudflare 502，当前不可用。
+- 36 秒以上的长片、或任何需要 ≥2 秒旁白的镜头，真实生成需等供应商恢复后再跑。
 - 工作台默认的视频模型就是 H（`config/models.json` 的 `defaults.video`），
   五阶段逐镜生成与一键品牌片共用同一 provider，无需切换模型。
