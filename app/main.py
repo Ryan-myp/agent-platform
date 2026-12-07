@@ -109,6 +109,7 @@ from app.services.delivery import DeliveryPackageError, DeliveryService
 from app.services.batch_export import BatchExportError, BatchExportService
 from app.services.contact_sheet import ContactSheetError, ContactSheetService
 from app.services.model_probe import probe_profile
+from app.services.video_provider_probe import probe_video_provider
 from app.services.marketing import MarketingReadinessService
 from app.services.marketing_audit import MarketingAuditError, MarketingVideoAudit
 from app.services.brand_video import BrandVideoError, BrandVideoService
@@ -659,6 +660,39 @@ def create_app(
         credentials = current_settings.model_credentials or {}
         api_key = credentials.get(profile_id) or current_settings.api_keys.get(profile.api_key_env)
         return probe_profile(profile, api_key)
+
+    @application.get("/api/video-provider/status")
+    def video_provider_status(request: Request) -> dict[str, Any]:
+        """视频供应商只读健康诊断：不提交任务、不产生费用。"""
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host):
+            raise HTTPException(status_code=403, detail="供应商诊断仅允许从本机工作台查看。")
+        profile = current_settings.model_catalog.profiles.get(
+            str(current_settings.model_catalog.defaults.get("video") or "")
+        )
+        if profile is None or profile.adapter != "aixinghuo_grok_video":
+            return {
+                "available": False,
+                "message": "当前默认视频模型不是 AI 星火 Grok，跳过该诊断。",
+                "generation_started": False,
+                "cost": "none",
+            }
+        credentials = current_settings.model_credentials or {}
+        api_key = credentials.get(profile.id) or current_settings.api_keys.get(profile.api_key_env)
+        recent_task_id = None
+        try:
+            jobs = store.list_video_jobs()
+            for job in reversed(jobs):
+                task_id = job.get("provider_task_id") or job.get("task_id")
+                if task_id:
+                    recent_task_id = str(task_id)
+                    break
+        except Exception:  # noqa: BLE001 - 诊断不应因历史任务读取失败而 500
+            recent_task_id = None
+        report = probe_video_provider(
+            base_url=profile.base_url, api_key=api_key, recent_task_id=recent_task_id
+        )
+        return {"available": True, **report}
 
     @application.get("/api/backup/export")
     def export_backup(request: Request) -> FileResponse:

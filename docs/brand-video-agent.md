@@ -44,3 +44,10 @@
 - 36 秒以上的长片、或任何需要 ≥2 秒旁白的镜头，真实生成需等供应商恢复后再跑。
 - 工作台默认的视频模型就是 H（`config/models.json` 的 `defaults.video`），
   五阶段逐镜生成与一键品牌片共用同一 provider，无需切换模型。
+
+## 供应商只读诊断
+
+面板上的「检查供应商状态」按钮（接口 `GET /api/video-provider/status`）做**只读探测、
+不提交任务、不产生费用**：查 `/v1/models` 的鉴权与授权模型，并用最近一个视频任务的
+task_id 查状态 / 额度归属（group、channel_id、quota）。生成报 409 时先看这里，
+不要盲目重复提交付费任务。实现见 `app/services/video_provider_probe.py`。

@@ -2340,7 +2340,9 @@ function renderBrandVideoPanel(project) {
         ${shots.length ? `<p class="form-note">检测到 ${shots.length} 个镜头任务；生成前会再检查品牌资料、真实演示与已确认分镜。</p>` : '<p class="form-note">还没有镜头任务，请先在下面的创作步骤里完成脚本、分镜与镜头任务，再回来一键出片。</p>'}
         ${gateBlockers.length ? `<p class="form-note">尚未满足生成条件：${escapeHTML(gateBlockers.join("、"))}。</p>` : ""}
         <button class="button button-primary" id="render-brand-video" type="button" ${shots.length ? "" : "disabled"}>${output ? "重新生成品牌片" : "一键生成品牌片"}<span aria-hidden="true"> ↗</span></button>
+        <button class="button button-subtle" id="check-video-provider" type="button">检查供应商状态</button>
         <div id="brand-video-render-status" role="status" aria-live="polite"></div>
+        <div id="video-provider-status" role="status" aria-live="polite"></div>
       </div>
     </div>
     ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${escapeHTML(finalUrl)}" aria-label="品牌宣传片成片"></video>
@@ -2369,6 +2371,35 @@ async function renderBrandVideo() {
       button.disabled = false;
       button.innerHTML = '重新生成品牌片<span aria-hidden="true"> ↗</span>';
     }
+  }
+}
+
+async function checkVideoProvider() {
+  const button = workspace.querySelector("#check-video-provider");
+  const box = workspace.querySelector("#video-provider-status");
+  if (button) button.disabled = true;
+  if (box) box.textContent = "正在只读探测供应商（不提交任务、不产生费用）…";
+  try {
+    const result = await api("/api/video-provider/status", {
+      headers: { "Origin": window.location.origin },
+    });
+    if (!box) return;
+    if (!result.available) {
+      box.textContent = result.message || "当前模型不支持该诊断。";
+      return;
+    }
+    const reach = result.reachable ? "接口可达" : "接口不可达";
+    const models = (result.models || []).join("、") || "无授权模型";
+    const parts = [`供应商：${reach} · 授权模型：${models}`];
+    if (result.task) {
+      parts.push(`最近任务：${result.task.status || "未知"}${result.task.progress ? ` ${result.task.progress}` : ""}${result.task.group ? ` · ${result.task.group}` : ""}`);
+    }
+    const keyNotes = (result.notes || []).filter((n) => !n.startsWith("本诊断只做只读探测")).slice(0, 2);
+    box.textContent = parts.concat(keyNotes).join("。");
+  } catch (error) {
+    if (box) box.textContent = `探测失败：${error.message}`;
+  } finally {
+    if (button?.isConnected) button.disabled = false;
   }
 }
 
@@ -2814,6 +2845,7 @@ function renderProject() {
   });
   workspace.querySelector("#render-talking-head")?.addEventListener("click", renderTalkingHeadVideo);
   workspace.querySelector("#render-brand-video")?.addEventListener("click", renderBrandVideo);
+  workspace.querySelector("#check-video-provider")?.addEventListener("click", checkVideoProvider);
   workspace.querySelector("#run-marketing-audit")?.addEventListener("click", runMarketingAudit);
   workspace.querySelector("#auto-finalize-marketing")?.addEventListener("click", autoFinalizeMarketingVideo);
   workspace.querySelector("#generate-narration")?.addEventListener("click", generateNarrationAudio);
@@ -4011,10 +4043,9 @@ function showStudioNote() {
   if (resolveUncertain) resolveUncertain.hidden = !studio.uncertainSubmissionPending;
 }
 
-async function refreshImageStudio() {
+async function refreshImageStudio({ render = false } = {}) {
   const studio = studioState();
   studio.loading = true;
-  if (!studio.loaded) renderImageStudio();
   try {
     const described = await api("/api/images/presets");
     studio.presets = described.presets || [];
@@ -4038,7 +4069,11 @@ async function refreshImageStudio() {
   } finally {
     studio.loading = false;
   }
-  renderImageStudio();
+  if (render) renderImageStudio();
+  else {
+    showStudioNote();
+    updateStudioGalleryRegion();
+  }
 }
 
 async function showImageStudio() {
@@ -4051,9 +4086,9 @@ async function showImageStudio() {
   state.chatHistoryCursor = null;
   state.chatLoadingOlder = false;
   showNotice("");
+  await refreshImageStudio();
   renderImageStudio();
   renderProjects();
-  await refreshImageStudio();
 }
 
 function startStudioTimer() {
