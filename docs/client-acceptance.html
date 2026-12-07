@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>AI 内容创作平台 · 客户验收说明</title>
+<style>
+  :root {
+    --bg: #f5f7fb;
+    --paper: #ffffff;
+    --ink: #1f2430;
+    --muted: #6b7280;
+    --line: #e5e9f0;
+    --brand: #2f6fed;
+    --brand-soft: #eaf1ff;
+    --ok: #17803d;
+    --ok-soft: #e8f6ee;
+    --warn: #a85c00;
+    --warn-soft: #fff3e0;
+    --danger: #b42318;
+    --danger-soft: #fdecea;
+    --shadow: 0 8px 24px rgba(31, 36, 48, 0.06);
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    line-height: 1.7;
+    -webkit-font-smoothing: antialiased;
+  }
+  .page { max-width: 1080px; margin: 0 auto; padding: 40px 24px 72px; }
+  .hero {
+    background: linear-gradient(135deg, #2f6fed 0%, #5b8def 100%);
+    color: #fff;
+    border-radius: 18px;
+    padding: 36px 40px;
+    box-shadow: var(--shadow);
+  }
+  .hero .eyebrow { font-size: 13px; letter-spacing: .12em; opacity: .85; margin: 0 0 10px; }
+  .hero h1 { margin: 0 0 12px; font-size: 32px; line-height: 1.3; }
+  .hero p { margin: 0; font-size: 16px; opacity: .95; max-width: 760px; }
+  .meta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .meta span { background: rgba(255,255,255,.16); border-radius: 999px; padding: 5px 14px; font-size: 13px; }
+  .section { margin-top: 28px; }
+  .section > h2 {
+    font-size: 21px; margin: 0 0 14px; display: flex; align-items: center; gap: 10px;
+  }
+  .section > h2::before { content: ""; width: 4px; height: 20px; border-radius: 2px; background: var(--brand); }
+  .card {
+    background: var(--paper); border: 1px solid var(--line); border-radius: 14px;
+    padding: 22px 24px; box-shadow: var(--shadow);
+  }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+  .feature { background: var(--paper); border: 1px solid var(--line); border-radius: 14px; padding: 20px 22px; box-shadow: var(--shadow); }
+  .feature h3 { margin: 0 0 8px; font-size: 16px; }
+  .feature p { margin: 0; color: var(--muted); font-size: 14px; }
+  .tag { display: inline-block; font-size: 12px; border-radius: 6px; padding: 2px 8px; margin-right: 6px; }
+  .tag.ok { background: var(--ok-soft); color: var(--ok); }
+  .tag.warn { background: var(--warn-soft); color: var(--warn); }
+  .tag.danger { background: var(--danger-soft); color: var(--danger); }
+  .tag.info { background: var(--brand-soft); color: var(--brand); }
+  table { width: 100%; border-collapse: collapse; font-size: 14px; }
+  th, td { text-align: left; padding: 12px 14px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { background: #f8fafc; color: var(--muted); font-weight: 600; white-space: nowrap; }
+  tr:last-child td { border-bottom: 0; }
+  ol, ul { padding-left: 20px; margin: 0; }
+  li { margin: 7px 0; }
+  .steps li { margin-bottom: 12px; }
+  .steps strong { color: var(--ink); }
+  .note { background: var(--brand-soft); border-left: 4px solid var(--brand); border-radius: 0 10px 10px 0; padding: 14px 18px; font-size: 14px; margin-top: 14px; }
+  .warning { background: var(--warn-soft); border-left-color: var(--warn); }
+  .small { font-size: 13px; color: var(--muted); }
+  .footer { margin-top: 36px; text-align: center; color: var(--muted); font-size: 13px; }
+  code { background: #f1f3f7; border-radius: 4px; padding: 1px 6px; font-size: 13px; }
+  details { margin-top: 14px; }
+  summary { cursor: pointer; color: var(--brand); font-weight: 600; font-size: 14px; }
+  details .card { margin-top: 10px; }
+  @media (max-width: 640px) {
+    .hero { padding: 26px 22px; }
+    .hero h1 { font-size: 26px; }
+    .page { padding: 20px 14px 48px; }
+    .card { padding: 18px; }
+    th, td { padding: 10px 8px; font-size: 13px; }
+  }
+</style>
+</head>
+<body>
+<div class="page">
+
+  <header class="hero">
+    <p class="eyebrow">交付验收 · 第一版</p>
+    <h1>AI 内容创作平台 · 客户验收说明</h1>
+    <p>面向品牌营销视频与 AI 口播场景，平台已具备从 brief 到脚本、分镜、镜头任务、成片预览的完整链路。本版重点说明「能用什么、怎么验收、已验证到什么程度、还受什么限制」。</p>
+    <div class="meta">
+      <span>版本：v1.0</span>
+      <span>日期：2026-12-07</span>
+      <span>代码基线：main @ 0b6b78d</span>
+      <span>适用范围：品牌营销 / AI 口播</span>
+    </div>
+  </header>
+
+  <section class="section">
+    <h2>一、交付了什么</h2>
+    <div class="grid">
+      <div class="feature">
+        <h3><span class="tag info">流程</span>品牌营销五阶段工作流</h3>
+        <p>脚本 → 视觉设定 → 分镜 → 镜头任务 → 视频。草稿可编辑、确认、回退与恢复历史版本；确认镜头任务后才进入付费生成，避免空 brief 直接出片。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag info">能力</span>AI 星火 · 一键品牌片</h3>
+        <p>基于已确认镜头逐镜生成画面与原生音轨，自动烧顶部要点 / 底部逐句台词字幕并按顺序拼接； 「检查供应商状态」为只读探测，不提交付费任务。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag info">能力</span>AI 口播 · 真人出镜</h3>
+        <p>上传正脸照后，纯文生视频路线自动切 5–15 秒片段、由模型生成口型与音轨，烧双层字幕后拼接；默认不跑本地唇形贴图，嘴部清晰度更高。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag info">保障</span>事实门禁与成本保护</h3>
+        <p>品牌资料、已核实产品事实、目标受众、有效时长齐备才放行；含产品界面镜头必须提供真实演示素材，CTA 只取 brief 中唯一一条且仅落最后一镜。失败重跑只补失败片段，提交结果不确定不自动重试。</p>
+      </div>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>二、客户怎么验</h2>
+    <div class="card">
+      <ol class="steps">
+        <li><strong>启动并打开工作台。</strong>服务启动后访问本机地址；右上角「模型配置」确认文本、图像、视频模型与凭据状态（密钥不会明文出现在页面接口返回中）。</li>
+        <li><strong>建一个品牌营销项目。</strong>填写 brief：品牌资料快照、已核实产品事实、目标受众、有效时长、单一 CTA。若分镜里有产品界面镜头，先上传真实操作录屏并登记演示步骤。</li>
+        <li><strong>走完五阶段并确认「镜头任务」。</strong>每一步可先看草稿、质量检查提示，再确认；需要修改时回退或恢复历史版本。</li>
+        <li><strong>验品牌片。</strong>在项目页顶部「AI 星火 · 一键品牌片」面板先点「检查供应商状态」，确认鉴权、授权模型与额度归属；再点「一键生成品牌片」，观察逐镜进度，完成后在面板内预览成片。</li>
+        <li><strong>验口播。</strong>另建「AI 口播 · 真人出镜」项目，上传正脸照、填口播稿并确认分镜；点「生成口播视频」，检查音轨、逐句字幕、嘴部清晰度与半身手势。</li>
+        <li><strong>验成本与失败恢复。</strong>查看用量记录与任务队列；故意断开供应商或制造失败时，已成功片段进缓存，重跑不会为它们重复提交付费任务。</li>
+      </ol>
+      <div class="note">一键生成只表示「技术链路可出片」，不替代人工审核。对外发布前仍需按品牌规范复核脚本、画面、事实与 CTA。</div>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>三、验收证据</h2>
+    <div class="card">
+      <table>
+        <thead><tr><th>验收项</th><th>结果</th><th>说明</th></tr></thead>
+        <tbody>
+          <tr>
+            <td>口播真实成片</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>默认 H 模型跑通 21.1 秒成片：720×1280 / 24fps / AAC 全程有声，半身与手势存在，顶部要点 + 底部逐句台词两层字幕清晰、不裁切，嘴部纹理清晰。</td>
+          </tr>
+          <tr>
+            <td>口播切片与字幕</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>5–15 秒自动切片、台词可无损还原、原生音轨不跑 TTS / Wav2Lip、失败不静默降级、付费提交不确定时不重试，均有自动化测试覆盖；口播相关 48 项单测通过。</td>
+          </tr>
+          <tr>
+            <td>品牌片严格门禁</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>缺品牌资料 / 事实 / 受众 / 时长、含 <code>product_ui</code> 但无真实演示、非单一 CTA 等场景会被拦截；品牌片相关 14 项测试通过。</td>
+          </tr>
+          <tr>
+            <td>供应商只读诊断</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>「检查供应商状态」只查授权模型与最近任务状态，不提交任务、不产生费用；7 项相关测试通过。</td>
+          </tr>
+          <tr>
+            <td>浏览器端到端</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>13 项端到端检查全绿，过程中发现并修复了图片创作输入被异步全量重渲染冲掉的问题。</td>
+          </tr>
+          <tr>
+            <td>全量自动化测试</td>
+            <td><span class="tag ok">已通过</span></td>
+            <td>全量 pytest 707 项通过，无回归。</td>
+          </tr>
+          <tr>
+            <td>品牌片真实长片出片</td>
+            <td><span class="tag danger">待供应商恢复</span></td>
+            <td>当前上游对 <code>duration ≥ 2</code> 持续返回 HTTP 409；账户余额与授权正常，属供应商侧额度预留限制，非本地代码问题。详见下方「已知限制」。</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="section">
+    <h2>四、已知限制与处理建议</h2>
+    <div class="grid">
+      <div class="feature">
+        <h3><span class="tag danger">阻断</span>品牌片长镜头 409</h3>
+        <p>诊断确认：账户余额 ¥38.02、分组 <code>grok-video-saver</code>、额度正常；同一密钥下 <code>duration=1</code> 可成功提交，<code>duration≥2</code> 全部 409，1.5 档同样受影响。T 特惠档存在 400 / 502 双重故障。建议等供应商恢复后再跑完整品牌片；1 秒片段无法承载完整台词，不建议靠拼接绕开。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag warn">边界</span>口播音色不是本人原声</h3>
+        <p>默认 native 路线使用模型原生音色，不是克隆音色；中文术语可能读错，多切片之间人物形象可能轻微漂移。若必须「本人原声 + 精准口型」，需走 hybrid 或接入 OmniHuman 数字人，并准备授权与公网可访问素材地址。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag warn">边界</span>字幕与唇形精度</h3>
+        <p>逐句字幕按字数比例铺到片段真实时长，不是音素级对齐；hybrid 本地唇形只做节奏对齐，不是精准音素级驱动。Wav2Lip 为非商用研究许可，商业交付前需换成授权模型。</p>
+      </div>
+      <div class="feature">
+        <h3><span class="tag warn">边界</span>人工审核不可省略</h3>
+        <p>一键生成 ≠ 可发布。品牌资料、产品事实、演示素材与 CTA 需要人工复核；供应商托管的视频 URL 可能过期，当前有效成片建议归档到本机交付包。</p>
+      </div>
+    </div>
+    <div class="note warning">建议的下一步：① 供应商恢复后补跑一轮完整品牌片真实成片并留样；② 若客户明确要求「本人原声」，再排期接入 OmniHuman / 授权唇形方案；③ 用客户真实品牌资料与演示素材走一遍严格门禁，作为最终验收基线。</div>
+  </section>
+
+  <section class="section">
+    <h2>五、接口与技术对接附录</h2>
+    <details>
+      <summary>展开查看关键接口与实现位置</summary>
+      <div class="card">
+        <table>
+          <thead><tr><th>用途</th><th>接口 / 文件</th></tr></thead>
+          <tbody>
+            <tr><td>品牌片门禁预检</td><td><code>GET /api/projects/{id}/brand-video/gate</code></td></tr>
+            <tr><td>一键生成品牌片</td><td><code>POST /api/projects/{id}/brand-video/render</code></td></tr>
+            <tr><td>供应商只读状态</td><td><code>GET /api/video-provider/status</code></td></tr>
+            <tr><td>口播人像上传 / 出片</td><td><code>POST /api/projects/{id}/talking-head/portrait</code> / <code>POST /api/projects/{id}/talking-head/render</code></td></tr>
+            <tr><td>实现模块</td><td><code>app/services/brand_video.py</code>、<code>app/services/talking_head.py</code>、<code>app/services/video_provider_probe.py</code></td></tr>
+            <tr><td>详细说明</td><td><code>docs/brand-video-agent.md</code>、<code>docs/talking-head-agent.md</code></td></tr>
+          </tbody>
+        </table>
+      </div>
+    </details>
+  </section>
+
+  <p class="footer">本说明基于当前代码基线整理；供应商能力、价格与额度以平台控制台实际状态为准。</p>
+</div>
+</body>
+</html>
