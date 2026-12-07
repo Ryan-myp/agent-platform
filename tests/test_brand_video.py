@@ -15,9 +15,10 @@ from app.store import ProjectStore
 class StubProvider:
     ready = True
 
-    def __init__(self, *, media_dir=None, fail=False, uncertain=False):
+    def __init__(self, *, media_dir=None, fail=False, uncertain=False, fail_message=None):
         self.calls: list[dict] = []
         self.fail = fail
+        self.fail_message = fail_message
         self.uncertain = uncertain
         self.media_dir = Path(media_dir) if media_dir else Path("/tmp")
         self.profile = type("P", (), {"model_id": "grok-imagine-video-H", "id": "aixinghuo-grok-video-3"})()
@@ -27,7 +28,7 @@ class StubProvider:
         if self.uncertain:
             raise VideoSubmissionUncertainError("创建视频任务时供应商返回服务端错误（HTTP 502）")
         if self.fail:
-            raise RuntimeError("upstream 400")
+            raise RuntimeError(self.fail_message or "upstream 400")
         # 返回一个本地绝对路径，_materialize 会直接拷过来（不触发 _download）。
         target = self.media_dir / f"brand-{len(self.calls)}.mp4"
         target.write_bytes(b"BRAND_MP4" * 200)
@@ -241,3 +242,87 @@ def test_render_requires_provider_key(tmp_path):
         service.render(project["id"])
     assert exc.value.status_code == 503
     assert provider.calls == []
+
+
+# ---------- 加强：事实溯源、成本预估、CTA 边界、缓存指纹 ----------
+
+def test_gate_blocks_absolute_claim_and_unregistered_url(tmp_path):
+    service, store, *_ = _service(tmp_path)
+    project = _project(store)
+    project["workflow"]["video"]["shots"][0]["voiceover"] = (
+        "我们是行业第一，官网 www.fake-vendor.example。"
+    )
+    store.save(project)
+    gate = BrandVideoService.gate(project)
+    assert gate["ready"] is False
+    assert "absolute_claim" in gate["blocking"]
+    assert "unverified_url" in gate["blocking"]
+    codes = {item["code"] for item in gate["fact_risks"]}
+    assert {"absolute_claim", "unverified_url"} <= codes
+
+
+def test_gate_warns_unverified_number_without_blocking(tmp_path):
+    service, store, *_ = _service(tmp_path)
+    project = _project(store)
+    project["workflow"]["video"]["shots"][0]["voiceover"] = "效率提升 300%，欢迎体验。"
+    store.save(project)
+    gate = BrandVideoService.gate(project)
+    assert gate["ready"] is True
+    assert any("unverified_number" in item for item in gate["warning"])
+    assert any(item["code"] == "unverified_number" for item in gate["fact_risks"])
+
+
+def test_gate_estimate_matches_slice_plan(tmp_path):
+    service, store, *_ = _service(tmp_path)
+    project = _project(store)
+    gate = BrandVideoService.gate(project)
+    expected = sum(
+        len(BrandVideoService._slice_shot(shot))
+        for shot in project["workflow"]["video"]["shots"]
+    )
+    assert gate["estimate"]["segment_count"] == expected
+    assert gate["estimate"]["estimated_seconds"] > 0
+    assert "参考价" in gate["estimate"]["price_note"]
+
+
+def test_render_places_cta_on_last_generated_slice_when_final_shot_has_no_dialogue(tmp_path):
+    service, store, assets, provider = _service(tmp_path)
+    project = _project(store)
+    project["workflow"]["video"]["shots"].append({
+        "shot_id": "S03",
+        "asset_kind": "generated_broll",
+        "aspect_ratio": "9:16",
+        "duration_seconds": 5,
+        "voiceover": "",
+        "screen_text": "片尾",
+        "video_prompt": "品牌落版",
+    })
+    store.save(project)
+    service._download = lambda url, target: target.write_bytes(b"BRAND_MP4" * 200)
+    result = service.render(project["id"])
+    assert result["shot_count"] == 2
+    assert result["segment_count"] == 2
+    assert "立即预约试用" not in provider.calls[0]["screen_text"]
+    assert "立即预约试用" in provider.calls[-1]["screen_text"]
+
+
+def test_cache_key_includes_aspect_ratio_and_provider_base():
+    args = ("anchor", "prompt", "台词", "要点", 5, "grok-imagine-video-H")
+    first = BrandVideoService._cache_key(*args, "9:16", "https://a.example")
+    different_ratio = BrandVideoService._cache_key(*args, "16:9", "https://a.example")
+    different_provider = BrandVideoService._cache_key(*args, "9:16", "https://b.example")
+    assert len({first, different_ratio, different_provider}) == 3
+
+
+def test_render_409_error_points_to_readonly_diagnostic(tmp_path):
+    provider = StubProvider(
+        fail=True, fail_message="HTTP 409 Unable to reserve video balance"
+    )
+    service, store, assets, provider = _service(tmp_path, provider=provider)
+    project = _project(store)
+    with pytest.raises(BrandVideoError) as exc:
+        service.render(project["id"])
+    assert exc.value.status_code == 502
+    assert "检查供应商状态" in str(exc.value)
+    assert "不要重复提交付费任务" in str(exc.value)
+    assert len(provider.calls) == 1

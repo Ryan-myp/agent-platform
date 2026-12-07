@@ -111,6 +111,7 @@ def test_brand_video_gate_is_readonly(tmp_path, monkeypatch):
         assert response.status_code == 200
         gate = response.json()
         assert "ready" in gate and "blocking" in gate
+        assert "estimate" in gate and "fact_risks" in gate
         assert gate["ready"] is False  # 缺品牌资料包与已确认分镜
         assert provider.calls == []
 

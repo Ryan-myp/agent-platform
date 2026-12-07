@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import shutil
 import subprocess
 import tempfile
@@ -32,17 +33,117 @@ from app.services.marketing import MarketingReadinessService
 from app.services.talking_head import TalkingHeadService
 from app.store import ProjectStore
 
-BRAND_CACHE_VERSION = "brand-v1"
+BRAND_CACHE_VERSION = "brand-v2"
 BRAND_MIN_SECONDS = 5
 BRAND_MAX_SECONDS = 12
 BRAND_CHARS_PER_SECOND = 4.5
 BRAND_ADAPTER = "aixinghuo_grok_video"
+# 只用于生成前提示，实际扣费以供应商账单为准。
+BRAND_REFERENCE_PRICE_PER_SECOND = 0.56
+
+# 确定性事实风险规则：不调用模型，只做文本扫描，结果只作门禁与人工复核提示。
+ABSOLUTE_CLAIM_PATTERNS = (
+    # 「第一步 / 第一批」是步骤描述，不是功效承诺。
+    r"第一(?!步|时间|批|次|版|轮|章|季|集|类|种)",
+    "唯一", "最好", "最佳", "最强", "100%", "百分百", "保证", "根治",
+    "彻底解决", "永久", "国家级", "顶级", "零风险", "绝对",
+)
+TESTIMONIAL_PATTERNS = ("用户评价", "客户评价", "用户说", "客户说", "口碑相传", "好评如潮")
+# 规格/画幅/分辨率等数字不是事实主张，不当作未核实数据。
+TECHNICAL_NUMBER_RE = re.compile(
+    r"\b\d{2,4}[pP]\b|\b\d+\s*[:：]\s*\d+\b|\b\d+[kK]\b", re.UNICODE
+)
+CLAIM_NUMBER_RE = re.compile(
+    r"(\d+(?:\.\d+)?\s*(?:%|％|倍|万|亿|家|人|元|天|小时|分钟|次))", re.UNICODE
+)
+URL_RE = re.compile(r"(?:https?://|www\.)[^\s，。；、）)]+", re.IGNORECASE)
 
 
 class BrandVideoError(RuntimeError):
     def __init__(self, message: str, status_code: int = 400):
         super().__init__(message)
         self.status_code = status_code
+
+
+def _normalize(text: str) -> str:
+    return re.sub(r"\s+", "", str(text or ""))
+
+
+def scan_fact_risks(project: dict[str, Any], shots: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """扫描镜头文案里的未核实主张，返回可解释的风险条目。
+
+    只做确定性字符串检查：绝对化承诺与未登记网址直接阻断；数字与证言措辞
+    提示复核。已核实事实来自 brief.product_facts 与品牌快照 facts，缺失时
+    任何数字主张都会提示，避免在资料不全时把臆造数据送进付费生成。
+    """
+    brief = project.get("brief") if isinstance(project.get("brief"), dict) else {}
+    snapshot = (
+        project.get("brand_kit_snapshot")
+        if isinstance(project.get("brand_kit_snapshot"), dict) else {}
+    )
+    snapshot_facts = snapshot.get("facts")
+    if isinstance(snapshot_facts, (list, tuple)):
+        snapshot_facts = "；".join(str(item) for item in snapshot_facts)
+    known = "；".join(
+        str(value or "") for value in (
+            brief.get("product_facts"), brief.get("product"), brief.get("business"),
+            brief.get("audience"), brief.get("cta"), snapshot.get("name"),
+            snapshot.get("positioning"), snapshot_facts,
+        )
+    )
+    known_norm = _normalize(known)
+    findings: list[dict[str, str]] = []
+
+    def add(shot_id: str, code: str, severity: str, title: str, message: str, excerpt: str) -> None:
+        findings.append({
+            "shot_id": shot_id, "code": code, "severity": severity,
+            "title": title, "message": message, "excerpt": excerpt[:120],
+        })
+
+    for shot in shots:
+        shot_id = str(shot.get("shot_id") or "")
+        text = " ".join(
+            str(shot.get(key) or "")
+            for key in ("voiceover", "dialogue", "screen_text", "video_prompt")
+        ).strip()
+        if not text:
+            continue
+        for pattern in ABSOLUTE_CLAIM_PATTERNS:
+            matched = re.search(pattern, text)
+            if matched:
+                add(
+                    shot_id, "absolute_claim", "blocking", "绝对化承诺",
+                    f"文案含「{matched.group(0)}」，这类功效承诺必须有可追溯依据；请先从 brief 删除或补充已核实事实。",
+                    text,
+                )
+                break
+        known_urls = {_normalize(url) for url in URL_RE.findall(known)}
+        for url in URL_RE.findall(text):
+            if _normalize(url) not in known_urls:
+                add(
+                    shot_id, "unverified_url", "blocking", "未登记网址",
+                    f"文案含未登记网址「{url}」；官网地址只能来自已确认的品牌资料。",
+                    text,
+                )
+                break
+        without_specs = TECHNICAL_NUMBER_RE.sub(" ", text)
+        for number in CLAIM_NUMBER_RE.findall(without_specs):
+            if _normalize(number) not in known_norm:
+                add(
+                    shot_id, "unverified_number", "warning", "数字待核实",
+                    f"文案含「{number}」但已核实事实里没有对应数据，请人工复核后再发布。",
+                    text,
+                )
+                break
+        for pattern in TESTIMONIAL_PATTERNS:
+            if pattern in text and "证言" not in known:
+                add(
+                    shot_id, "unverified_testimonial", "warning", "证言待核实",
+                    f"文案含「{pattern}」但没有登记证言来源，不要让模型臆造用户评价。",
+                    text,
+                )
+                break
+    return findings
 
 
 class BrandVideoService:
@@ -102,18 +203,49 @@ class BrandVideoService:
         ]
         if product_ui and not ((project.get("workflow") or {}).get("product_demo")):
             blocking.append("product_ui_missing_demo")
+        # 事实门禁：未核实数字/网址/绝对化承诺不让进入付费生成。
+        fact_risks = scan_fact_risks(project, shots)
+        for risk in fact_risks:
+            if risk["severity"] == "blocking":
+                blocking.append(risk["code"])
+            else:
+                warning.append(
+                    f"{risk['code']}（{risk['shot_id'] or '未编号镜头'}）：{risk['message']}"
+                )
         return {
             "ready": not blocking,
             "blocking": list(dict.fromkeys(blocking)),
             "warning": warning,
             "readiness": readiness,
+            "fact_risks": fact_risks,
+            "estimate": cls.estimate(project),
+        }
+
+    @classmethod
+    def estimate(cls, project: dict[str, Any]) -> dict[str, Any]:
+        """只读估算：与 render 使用同一套切片与时长规则，不调用供应商。"""
+        segment_count = 0
+        seconds = 0
+        for shot in cls._shots(project):
+            for spoken in cls._slice_shot(shot):
+                segment_count += 1
+                seconds += max(
+                    BRAND_MIN_SECONDS,
+                    min(BRAND_MAX_SECONDS, math.ceil(len(spoken) / BRAND_CHARS_PER_SECOND)),
+                )
+        return {
+            "segment_count": segment_count,
+            "estimated_seconds": seconds,
+            "estimated_cost_cny": round(seconds * BRAND_REFERENCE_PRICE_PER_SECOND, 2),
+            "price_note": (
+                f"参考价 ¥{BRAND_REFERENCE_PRICE_PER_SECOND:.2f}/秒（H 档 720p），"
+                "实际以供应商账单为准"
+            ),
         }
 
     @staticmethod
     def _slice_shot(shot: dict[str, Any]) -> list[str]:
         """把一镜台词切成模型单次能承载的 5–12 秒切片，标点优先。"""
-        import re
-
         text = " ".join(
             str(shot.get("voiceover") or shot.get("dialogue") or "").split()
         )
@@ -148,15 +280,21 @@ class BrandVideoService:
 
     # ---------- 缓存 ----------
 
+    def _provider_fingerprint(self) -> str:
+        """同一提示词在不同供应商地址下不复用缓存片段。"""
+        client = getattr(self.provider, "client", None)
+        base = getattr(client, "base_url", "") or getattr(self.provider, "base_url", "")
+        return str(base or "")
+
     @staticmethod
     def _cache_key(
         portrait_hash: str, prompt: str, spoken: str, screen_text: str,
-        seconds: int, model_id: str,
+        seconds: int, model_id: str, aspect_ratio: str, provider_base: str,
     ) -> str:
         digest = hashlib.sha256()
         for part in (
             BRAND_CACHE_VERSION, portrait_hash, prompt, spoken, screen_text,
-            str(seconds), model_id,
+            str(seconds), model_id, aspect_ratio, provider_base,
         ):
             encoded = str(part).encode("utf-8")
             digest.update(len(encoded).to_bytes(8, "big"))
@@ -322,7 +460,8 @@ class BrandVideoService:
         profile = getattr(self.provider, "profile", None)
         model_id = str(getattr(profile, "model_id", "") or getattr(profile, "id", "") or "")
         key = self._cache_key(
-            self._portrait_hash(project), prompt, spoken, screen_text, seconds, model_id
+            self._portrait_hash(project), prompt, spoken, screen_text, seconds, model_id,
+            str(shot.get("aspect_ratio") or "9:16"), self._provider_fingerprint(),
         )
         cached = self._cached_clip(key)
         if cached is not None:
@@ -347,7 +486,13 @@ class BrandVideoService:
                 "为避免重复扣费，本次不自动重试，请核对供应商任务后再发起。", 502,
             ) from exc
         except Exception as exc:  # noqa: BLE001
-            raise BrandVideoError(f"第 {index} 个镜头生成失败：{exc}", 502) from exc
+            detail = f"第 {index} 个镜头生成失败：{exc}"
+            if "409" in str(exc):
+                detail += (
+                    "。这是供应商侧额度预留失败；建议先点『检查供应商状态』确认授权与额度，"
+                    "不要重复提交付费任务。"
+                )
+            raise BrandVideoError(detail, 502) from exc
         url = str(result.get("asset_url") or "").strip()
         if not url:
             raise BrandVideoError(f"第 {index} 个镜头生成完成但没有返回视频地址。", 502)
@@ -388,20 +533,26 @@ class BrandVideoService:
             )
         shots = self._shots(project)
         cta = str((project.get("brief") or {}).get("cta") or "").strip()
+        # 先规划真正会生成切片的镜头：最后一镜可能没有台词，CTA 必须落到实际最后一镜。
+        plan: list[tuple[dict[str, Any], list[str]]] = []
+        for shot in shots:
+            spoken_slices = self._slice_shot(shot)
+            if spoken_slices:
+                plan.append((shot, spoken_slices))
+        if not plan:
+            raise BrandVideoError("镜头计划没有可朗读的台词或旁白，无法生成品牌片。", 422)
+        cta_shot_index = len(plan) - 1
+        cta_slice_index = len(plan[-1][1]) - 1
+
         clips: list[Path] = []
         cached_segments = 0
         shot_count = 0
         with tempfile.TemporaryDirectory(prefix="brand-video-") as tmp:
             workdir = Path(tmp)
             index = 0
-            for shot in shots:
-                spoken_slices = self._slice_shot(shot)
-                if not spoken_slices:
-                    continue
+            for shot_index, (shot, spoken_slices) in enumerate(plan):
                 shot_count += 1
                 screen_text = str(shot.get("screen_text") or "").strip()
-                # 只有最后一镜的最后一个切片落 CTA，保证成片只有一个下一步。
-                is_last_shot = shot is shots[-1]
                 for slice_index, spoken in enumerate(spoken_slices):
                     index += 1
                     seconds = max(
@@ -410,7 +561,11 @@ class BrandVideoService:
                             math.ceil(len(spoken) / BRAND_CHARS_PER_SECOND)),
                     )
                     headline = screen_text
-                    if is_last_shot and slice_index == len(spoken_slices) - 1 and cta:
+                    if (
+                        shot_index == cta_shot_index
+                        and slice_index == cta_slice_index
+                        and cta
+                    ):
                         headline = f"{headline} · {cta}".strip(" ·") if headline else cta
                     clip, was_cached = self._render_one(
                         project, shot, spoken, headline, seconds, workdir, index

@@ -2320,6 +2320,8 @@ const MARKETING_READINESS_LABELS = {
   missing_demo: "补充真实演示素材",
   missing_cta: "设置单一 CTA",
   final_video_not_ready: "完成最终视频",
+  absolute_claim: "含未核实的绝对化承诺",
+  unverified_url: "含未登记的网址",
 };
 
 function renderBrandVideoPanel(project) {
@@ -2338,6 +2340,8 @@ function renderBrandVideoPanel(project) {
       <div class="talking-head-controls">
         <p class="form-note">按已确认的镜头任务逐镜生成：AI 星火一次产出产品 / 场景画面、原生声音与字幕，再自动拼接。不另做 TTS，也不伪造产品界面；结尾只落一个 CTA。</p>
         ${shots.length ? `<p class="form-note">检测到 ${shots.length} 个镜头任务；生成前会再检查品牌资料、真实演示与已确认分镜。</p>` : '<p class="form-note">还没有镜头任务，请先在下面的创作步骤里完成脚本、分镜与镜头任务，再回来一键出片。</p>'}
+        ${gate?.estimate?.segment_count ? `<p class="form-note">预计生成 ${escapeHTML(String(gate.estimate.segment_count))} 段 / 约 ${escapeHTML(String(gate.estimate.estimated_seconds))} 秒；${escapeHTML(gate.estimate.price_note || "费用以供应商账单为准")}</p>` : ""}
+        ${(gate?.fact_risks || []).filter((risk) => risk.severity === "warning").slice(0, 2).map((risk) => `<p class="form-note">${escapeHTML(risk.title)}：${escapeHTML(risk.message)}</p>`).join("")}
         ${gateBlockers.length ? `<p class="form-note">尚未满足生成条件：${escapeHTML(gateBlockers.join("、"))}。</p>` : ""}
         <button class="button button-primary" id="render-brand-video" type="button" ${shots.length ? "" : "disabled"}>${output ? "重新生成品牌片" : "一键生成品牌片"}<span aria-hidden="true"> ↗</span></button>
         <button class="button button-subtle" id="check-video-provider" type="button">检查供应商状态</button>
