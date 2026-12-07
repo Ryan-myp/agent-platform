@@ -178,7 +178,7 @@ def test_browser_chat_workflow_archive_and_mobile_regression(tmp_path, monkeypat
             }""", {"projectId": chat_id})
             assert orphan_upload["status"] == 201, orphan_upload
             page.locator("#open-usage").click()
-            expect(page.locator("#usage-dialog")).to_be_visible()
+            expect(page.locator("#workspace > #usage-view")).to_be_visible()
             blocked_backup = page.request.get(
                 f"{base}/api/backup/export",
                 headers={"Origin": "https://attacker.example", "Sec-Fetch-Site": "cross-site"},
@@ -203,7 +203,6 @@ def test_browser_chat_workflow_archive_and_mobile_regression(tmp_path, monkeypat
             expect(page.locator("#storage-cleanup-status")).to_contain_text("已删除 1 条附件记录")
             remaining = page.request.get(f"{base}/api/storage/cleanup/preview").json()
             assert not any(item["filename"] == "e2e-orphan.txt" for item in remaining["attachments"])
-            page.locator("#close-usage").click()
 
             # Create a workflow, generate and approve one stage, then archive and reopen it.
             page.locator("#new-workflow").click()
@@ -870,7 +869,7 @@ def test_browser_series_copy_quality_revisions_and_compatibility_diagnostics(tmp
             page.locator("#open-usage").click()
             expect(page.locator("#video-jobs-title")).to_be_visible()
             expect(page.locator("#video-jobs-summary")).to_contain_text("后台工作线程运行中")
-            page.locator("#close-usage").click()
+            expect(page.locator("#top-title")).to_contain_text("用量与存储")
             assert not external_requests, external_requests
             assert not page_errors, page_errors
             assert not http_errors, http_errors

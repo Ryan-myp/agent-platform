@@ -60,7 +60,7 @@ const sideFilter = document.querySelector("#side-filter");
 const projectFilterInput = document.querySelector("#project-filter");
 const modelSelect = document.querySelector("#model-select");
 const modelsDialog = document.querySelector("#models-dialog");
-const usageDialog = document.querySelector("#usage-dialog");
+const usageView = document.querySelector("#usage-view");
 const confirmDialog = document.querySelector("#confirm-dialog");
 const renameDialog = document.querySelector("#rename-dialog");
 
@@ -7098,10 +7098,18 @@ async function restoreLatestBackup() {
 }
 
 async function showUsageSettings() {
-  if (!usageDialog.open) {
-    rememberDialogTrigger(usageDialog);
-    usageDialog.showModal();
-  }
+  state.viewMode = "usage";
+  workspace.classList.remove("chat-workspace");
+  document.querySelector("#top-title").textContent = "用量与存储";
+  const viewToggle = document.querySelector("#view-toggle");
+  viewToggle.hidden = true;
+  viewToggle.disabled = true;
+  syncModelControl();
+  // 沿用同一份内容节点，只把它移进工作台，保留已绑定的按钮事件。
+  workspace.innerHTML = "";
+  usageView.hidden = false;
+  workspace.appendChild(usageView);
+  renderProjects();
   await Promise.all([
     refreshUsageSummary(),
     refreshVideoJobsSummary(),
@@ -7195,9 +7203,7 @@ async function initialize() {
       }
     });
     document.querySelector("#close-models").addEventListener("click", () => modelsDialog.close());
-    document.querySelector("#close-usage").addEventListener("click", () => usageDialog.close());
     modelsDialog.addEventListener("close", () => restoreDialogFocus(modelsDialog));
-    usageDialog.addEventListener("close", () => restoreDialogFocus(usageDialog));
     document.querySelector("#rename-form").addEventListener("submit", saveProjectTitle);
     document.querySelector("#rename-cancel").addEventListener("click", () => renameDialog.close());
     bindImageStudioEvents();
