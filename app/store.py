@@ -501,6 +501,26 @@ class ProjectStore:
             )
         return novel
 
+    def save_novel_if_updated_at(self, novel: dict[str, Any], expected_updated_at: str) -> bool:
+        """Conditionally overwrite a novel only if it has not changed since the caller read it.
+
+        Mirrors ``save_if_updated_at`` for projects. Used to protect long-running
+        operations (e.g. chapter generation) from silently clobbering edits made
+        in another tab while the model call was in flight.
+        """
+        with self._connection() as connection:
+            cursor = connection.execute(
+                """UPDATE novels SET updated_at = ?, payload = ?
+                   WHERE id = ? AND updated_at = ?""",
+                (
+                    novel["updated_at"],
+                    json.dumps(novel, ensure_ascii=False),
+                    novel["id"],
+                    expected_updated_at,
+                ),
+            )
+        return cursor.rowcount == 1
+
     def get_novel(self, novel_id: str) -> dict[str, Any] | None:
         with self._connection() as connection:
             row = connection.execute("SELECT payload FROM novels WHERE id = ?", (novel_id,)).fetchone()

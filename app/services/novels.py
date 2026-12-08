@@ -33,6 +33,24 @@ class NovelService:
         self.settings = settings
         self.usage = usage
 
+    def _save_novel_checked(
+        self, novel: dict[str, Any], expected_updated_at: str, *, action: str
+    ) -> dict[str, Any]:
+        """Persist a novel only if it is unchanged since the caller read it.
+
+        Every write path reads a full-novel snapshot, mutates it and writes it
+        back. Without a compare-and-swap guard, a slow operation (notably the
+        text-model call in ``generate_chapter``) would overwrite edits made in
+        another tab while it was running. Reject with 409 so the user can
+        refresh instead of silently losing chapters or story-bible changes.
+        """
+        if not self.store.save_novel_if_updated_at(novel, expected_updated_at):
+            raise NovelError(
+                f"这部作品在你操作时已被别处更新，{action}未保存。请刷新后重试，避免覆盖他人修改。",
+                409,
+            )
+        return novel
+
     def list_novels(self) -> list[dict[str, Any]]:
         return [self._public_summary(novel) for novel in self.store.list_novels()]
 
@@ -73,6 +91,7 @@ class NovelService:
 
     def update_novel(self, novel_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         novel = self.get_novel(novel_id)
+        expected = novel["updated_at"]
         for field in ("title", *self.BIBLE_FIELDS):
             if field not in updates:
                 continue
@@ -81,10 +100,11 @@ class NovelService:
                 raise NovelError("作品名称不能为空。", 422)
             novel[field] = value
         novel["updated_at"] = _now()
-        return self.store.save_novel(novel)
+        return self._save_novel_checked(novel, expected, action="本次修改")
 
     def create_chapter(self, novel_id: str, data: dict[str, Any]) -> dict[str, Any]:
         novel = self.get_novel(novel_id)
+        expected = novel["updated_at"]
         number = data.get("chapter_number")
         if not isinstance(number, int) or isinstance(number, bool) or not 1 <= number <= 9999:
             raise NovelError("章节编号必须是 1 到 9999 的整数。", 422)
@@ -107,7 +127,7 @@ class NovelService:
         }
         novel["chapters"].append(chapter)
         novel["updated_at"] = now
-        self.store.save_novel(novel)
+        self._save_novel_checked(novel, expected, action="新章节")
         return chapter
 
     def _get_chapter(self, novel_id: str, chapter_id: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -138,6 +158,7 @@ class NovelService:
 
     def update_chapter(self, novel_id: str, chapter_id: str, updates: dict[str, Any]) -> dict[str, Any]:
         novel, chapter = self._get_chapter(novel_id, chapter_id)
+        expected = novel["updated_at"]
         changed = any(
             key in updates and str(updates[key] or "").strip() != str(chapter.get(key) or "")
             for key in ("title", "outline", "content")
@@ -164,18 +185,19 @@ class NovelService:
                     reason=f"第 {chapter['chapter_number']} 章已修改，请复核后续章节。",
                     updated_at=chapter["updated_at"],
                 )
-            self.store.save_novel(novel)
+            self._save_novel_checked(novel, expected, action="章节修改")
         return chapter
 
     def approve_chapter(self, novel_id: str, chapter_id: str) -> dict[str, Any]:
         novel, chapter = self._get_chapter(novel_id, chapter_id)
+        expected = novel["updated_at"]
         if not str(chapter.get("content") or "").strip():
             raise NovelError("请先编写或生成章节正文，再确认。", 409)
         chapter["status"] = "approved"
         chapter.pop("stale_reason", None)
         chapter["updated_at"] = _now()
         novel["updated_at"] = chapter["updated_at"]
-        self.store.save_novel(novel)
+        self._save_novel_checked(novel, expected, action="章节确认")
         return chapter
 
     def _invalidate_later_chapters(
@@ -222,6 +244,7 @@ class NovelService:
         if kind not in {"outline", "chapter"}:
             raise NovelError("未知的生成类型。", 422)
         novel, chapter = self._get_chapter(novel_id, chapter_id)
+        expected = novel["updated_at"]
         selected_model = model or self.settings.model_catalog.defaults.get("text")
         try:
             profile = self.settings.model_catalog.resolve(selected_model or "", "text")
@@ -303,5 +326,5 @@ class NovelService:
                 reason=f"第 {chapter['chapter_number']} 章已重新生成，请复核后续章节。",
                 updated_at=chapter["updated_at"],
             )
-        self.store.save_novel(novel)
+        self._save_novel_checked(novel, expected, action="生成结果")
         return chapter
