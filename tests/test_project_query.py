@@ -101,6 +101,30 @@ def test_query_projects_filters_by_track_and_status(tmp_path):
     assert client.get("/api/projects/query", params={"status": "complete"}).json()["total"] == 0
 
 
+def test_query_projects_filters_talking_head_track(tmp_path):
+    """AI 口播是正式轨道，按 track 筛选必须能把它单独筛出来。"""
+    client = make_client(tmp_path)
+    talking = create_project(client, track="talking_head", business="AI 科普口播")
+    create_project(client, track="drama")
+    create_project(client, track="marketing")
+
+    only_talking = client.get("/api/projects/query", params={"track": "talking_head"}).json()
+    assert only_talking["total"] == 1
+    assert [item["id"] for item in only_talking["items"]] == [talking["id"]]
+
+
+def test_query_projects_matches_chinese_track_label(tmp_path):
+    """用户用中文轨道名搜索（口播 / 短剧 / 营销）也应命中。"""
+    client = make_client(tmp_path)
+    talking = create_project(client, track="talking_head", business="模型原理讲解")
+    create_project(client, track="drama", business="古宅悬疑")
+    create_project(client, track="marketing", business="咖啡会员")
+
+    assert [item["id"] for item in client.get("/api/projects/query", params={"q": "口播"}).json()["items"]] == [talking["id"]]
+    assert client.get("/api/projects/query", params={"q": "短剧"}).json()["total"] == 1
+    assert client.get("/api/projects/query", params={"q": "营销"}).json()["total"] == 1
+
+
 def test_query_projects_sorts_by_title_when_requested(tmp_path):
     client = make_client(tmp_path)
     create_project(client, title="乙项目")

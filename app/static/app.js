@@ -374,6 +374,16 @@ function stageLabel(stageId) {
   return state.config.stages.find((stage) => stage.id === stageId)?.label || stageId;
 }
 
+const TRACK_LABELS = {
+  marketing: "品牌营销视频",
+  drama: "短剧 / 漫剧",
+  talking_head: "AI 口播 · 真人出镜",
+};
+
+function trackLabel(track) {
+  return TRACK_LABELS[track] || "品牌营销视频";
+}
+
 function modelName(modelId) {
   return state.config?.model_profiles?.find((item) => item.id === modelId)?.name || modelId;
 }
@@ -2709,7 +2719,7 @@ function renderProject() {
 
   workspace.innerHTML = `
     <div class="project-heading">
-      <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : project.track === "talking_head" ? "AI 口播 · 真人出镜" : "品牌营销视频")} · ${escapeHTML(project.brief.platform)} · ${escapeHTML(project.brief.duration_seconds)} 秒</p>
+      <div><p class="section-kicker">${escapeHTML(trackLabel(project.track))} · ${escapeHTML(project.brief.platform)} · ${escapeHTML(project.brief.duration_seconds)} 秒</p>
         <h1>${escapeHTML(project.title)}</h1>
         ${project.series_id ? `<p class="project-series-note">EP${String(project.episode_number || 0).padStart(2, "0")} · ${escapeHTML(linkedSeries?.title || "所属故事系列")}</p>` : ""}
         <p class="project-description">${escapeHTML(project.brief.business)} · 面向 ${escapeHTML(project.brief.audience)}</p></div>
@@ -3015,11 +3025,11 @@ function recordCardMarkup(project) {
   const completedStages = Object.values(project.workflow || {}).filter((item) => item.status === "approved").length
     + (videoShotStats(project).complete ? 1 : 0);
   const brief = project.brief || {};
-  const searchText = [project.track === "drama" ? "短剧 漫剧" : project.track === "talking_head" ? "AI 口播 真人出镜" : "品牌营销视频", project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
+  const searchText = [trackLabel(project.track), project.title, brief.product, brief.business, brief.platform, brief.audience].filter(Boolean).join(" ");
   return `<article class="record-card" data-record-card data-complete="${status.complete}" data-search-text="${escapeHTML(searchText)}">
     <header class="record-card-heading">
       <label class="record-check" title="选择此项目"><input type="checkbox" data-select-record="${escapeHTML(project.id)}" aria-label="选择 ${escapeHTML(project.title || "未命名制作")}" ${recordSelection.has(project.id) ? "checked" : ""} /></label>
-      <div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : "品牌营销视频")} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒</p>
+      <div><p class="section-kicker">${escapeHTML(trackLabel(project.track))} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒</p>
         <h2>${escapeHTML(project.title || "未命名制作")}</h2></div>
       <span class="record-status ${status.complete ? "is-complete" : ""}">${escapeHTML(status.label)}</span>
     </header>
@@ -3312,7 +3322,7 @@ function renderProductionRecords() {
         </div>
         <span class="record-divider" aria-hidden="true"></span>
         <label class="record-select">类型
-          <select id="record-track">${[["all", "全部类型"], ["drama", "短剧 / 漫剧"], ["marketing", "品牌营销"]].map(([value, label]) => `<option value="${value}" ${query.track === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
+          <select id="record-track">${[["all", "全部类型"], ["marketing", "品牌营销"], ["drama", "短剧 / 漫剧"], ["talking_head", "AI 口播"]].map(([value, label]) => `<option value="${value}" ${query.track === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
         <label class="record-select">排序
           <select id="record-sort">${[["updated_desc", "最近更新"], ["created_desc", "创建时间"], ["title", "名称"]].map(([value, label]) => `<option value="${value}" ${query.sort === value ? "selected" : ""}>${label}</option>`).join("")}</select></label>
       </div>
@@ -3485,7 +3495,7 @@ function renderProductionRecordDetail(project) {
       <div class="record-detail-actions"><a class="button button-subtle" href="/api/projects/${encodeURIComponent(project.id)}/export">导出项目副本</a>
         <a class="button button-primary" href="/api/projects/${encodeURIComponent(project.id)}/delivery">下载制作交付包</a>
         <button class="button button-subtle" id="continue-production" type="button">打开创作流程</button></div></div>
-    <header class="record-detail-heading"><div><p class="section-kicker">${escapeHTML(project.track === "drama" ? "短剧 / 漫剧" : "品牌营销视频")} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒 · 创建于 ${escapeHTML(recordDate(project.created_at))}</p>
+    <header class="record-detail-heading"><div><p class="section-kicker">${escapeHTML(trackLabel(project.track))} · ${escapeHTML(brief.platform || "创作流程")} · ${escapeHTML(brief.duration_seconds || "—")} 秒 · 创建于 ${escapeHTML(recordDate(project.created_at))}</p>
       <h1 id="record-detail-title">${escapeHTML(project.title || "未命名制作")}</h1>
       <p>${escapeHTML(brief.business || "创作项目")}${brief.audience ? ` · 面向 ${escapeHTML(brief.audience)}` : ""}</p></div>
       <span class="record-status ${productionState(project).complete ? "is-complete" : ""}">${escapeHTML(productionState(project).label)}</span></header>

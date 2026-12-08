@@ -351,9 +351,12 @@ class WorkflowService:
     @staticmethod
     def _project_search_text(project: dict) -> str:
         brief = project.get("brief") or {}
+        track = str(project.get("track") or "")
         parts = [
             project.get("title"),
-            project.get("track"),
+            track,
+            # 用户会用中文轨道名搜索（搜「口播」「短剧」「营销」），只放英文 track 值会漏。
+            TRACK_LABELS.get(track, ""),
             brief.get("business"),
             brief.get("product"),
             brief.get("platform"),
@@ -381,7 +384,7 @@ class WorkflowService:
         for raw in self.store.list():
             if mode and raw.get("mode") != mode:
                 continue
-            if track in {"drama", "marketing"} and raw.get("track") != track:
+            if track in TRACK_LABELS and raw.get("track") != track:
                 continue
             state = self.project_state(raw)
             if status == "complete" and not state["complete"]:

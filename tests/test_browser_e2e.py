@@ -227,6 +227,10 @@ def test_browser_chat_workflow_archive_and_mobile_regression(tmp_path, monkeypat
             workflow_entry.locator("[data-archive-project]").click()
             page.locator("#confirm-accept").click()
             page.locator("#open-records").click()
+            # All three tracks must be selectable in the record type filter.
+            assert page.locator("#record-track option").all_text_contents() == [
+                "全部类型", "品牌营销", "短剧 / 漫剧", "AI 口播"
+            ]
             record_card = page.locator("[data-record-card]").filter(has_text=workflow_title)
             expect(record_card).to_be_visible()
             record_card.locator(".record-open-button").click()
