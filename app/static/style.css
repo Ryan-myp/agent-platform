@@ -58,6 +58,12 @@ button:disabled { cursor: not-allowed; }
 .project-management button { width: 25px; height: 28px; display: grid; place-items: center; border: 0; border-radius: 5px; background: transparent; color: #687971; font-size: 15px; }
 .project-management button:hover { background: #e2efe9; color: var(--ink); }
 .empty-projects { margin: 2px 8px; color: var(--muted); font-size: 12px; line-height: 1.6; }
+.load-more-projects {
+  margin: 6px 8px 2px; padding: 7px 10px; border: 1px dashed #bcd9cd; border-radius: 6px;
+  background: #f4faf7; color: var(--accent-dark); font-size: 11px; font-weight: 600;
+  cursor: pointer; transition: background .14s ease, border-color .14s ease;
+}
+.load-more-projects:hover { background: #e2efe9; border-color: #8ecbb9; }
 .sidebar-bottom { display: flex; align-items: center; gap: 8px; margin-top: auto; border-top: 1px solid var(--line); padding: 16px 4px 2px; color: var(--muted); font-size: 10px; }
 .connection-dot, .state-dot { width: 7px; height: 7px; flex: 0 0 7px; border-radius: 50%; background: #7baa7e; }
 .connection-dot.is-unconfigured { background: var(--accent); }

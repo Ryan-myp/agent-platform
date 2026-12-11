@@ -1270,3 +1270,48 @@ def test_browser_video_studio_modes_and_preflight(tmp_path, monkeypatch):
         server_thread.join(timeout=5)
 
     assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_sidebar_pagination_and_search(tmp_path, monkeypatch):
+    """侧栏历史对话：默认 20 条 + 加载更多 + 服务端查询过滤。"""
+    base, server, server_thread, _application = start_isolated_app(tmp_path, monkeypatch)
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(10_000)
+
+            # 造 25 个对话，超过侧栏首屏 20 条。
+            for index in range(25):
+                response = page.request.post(
+                    f"{base}/api/chat/sessions",
+                    data={"title": f"侧栏分页对话 {index:02d}"},
+                )
+                assert response.ok, response.text()
+
+            page.goto(base, wait_until="networkidle")
+            expect(page.locator("#chat-input")).to_be_visible()
+
+            # 默认只显示 20 条，并出现「加载更多」。
+            expect(page.locator(".project-link")).to_have_count(20)
+            more = page.locator("#load-more-projects")
+            expect(more).to_be_visible()
+            expect(more).to_contain_text("还有 5 条")
+            more.click()
+            expect(page.locator(".project-link")).to_have_count(25)
+            expect(page.locator("#load-more-projects")).to_have_count(0)
+
+            # 查询：输入关键词后只保留匹配项，加载计数重置。
+            page.locator("#project-filter").fill("侧栏分页对话 07")
+            expect(page.locator(".project-link")).to_have_count(1)
+            expect(page.locator(".project-link").first).to_contain_text("侧栏分页对话 07")
+
+            # 无匹配时给出提示。
+            page.locator("#project-filter").fill("不存在的关键词xyz")
+            expect(page.locator(".empty-projects")).to_contain_text("没有匹配")
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"

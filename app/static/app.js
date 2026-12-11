@@ -7,6 +7,7 @@ const state = {
   config: null,
   projects: [],
   projectFilter: "",
+  sidebarVisibleCount: 20,
   series: [],
   brandKits: [],
   novels: [],
@@ -455,17 +456,29 @@ function addPendingUploads(fileList) {
   renderPendingAttachments();
 }
 
-const SIDEBAR_FILTER_THRESHOLD = 6;
+const SIDEBAR_PAGE_SIZE = 20;
+
+function projectMatchesFilter(project, keyword) {
+  if (!keyword) return true;
+  const haystack = [
+    project.title,
+    project.mode === "chat" ? "普通对话 对话 chat" : "创作流程 workflow",
+    stageLabel(project.active_stage),
+    trackLabel(project.track),
+  ].join(" ").toLowerCase();
+  return haystack.includes(keyword);
+}
 
 function renderProjects() {
   const recentProjects = state.projects.filter((project) => !project.archived);
   const keyword = state.projectFilter.trim().toLowerCase();
-  const filtered = keyword
-    ? recentProjects.filter((project) => String(project.title || "").toLowerCase().includes(keyword))
-    : recentProjects;
-  if (sideFilter) sideFilter.hidden = recentProjects.length < SIDEBAR_FILTER_THRESHOLD;
-  projectList.innerHTML = filtered.length
-    ? filtered.map((project) => `
+  const filtered = recentProjects.filter((project) => projectMatchesFilter(project, keyword));
+  const visible = filtered.slice(0, state.sidebarVisibleCount);
+  const hidden = filtered.length - visible.length;
+  // 搜索是查询能力，始终可用；列表足够长时才显示输入框。
+  if (sideFilter) sideFilter.hidden = recentProjects.length < 6 && !keyword;
+  projectList.innerHTML = (visible.length
+    ? visible.map((project) => `
       <div class="project-entry">
         <button class="project-link ${state.project?.id === project.id ? "is-active" : ""}"
           type="button" data-project-id="${escapeHTML(project.id)}" ${state.project?.id === project.id ? 'aria-current="page"' : ""}>
@@ -479,7 +492,10 @@ function renderProjects() {
       </div>`).join("")
     : keyword
       ? `<p class="empty-projects">没有匹配「${escapeHTML(state.projectFilter.trim())}」的对话。</p>`
-      : '<p class="empty-projects">你的对话和创作流程会出现在这里。</p>';
+      : '<p class="empty-projects">你的对话和创作流程会出现在这里。</p>')
+    + (hidden > 0
+      ? `<button type="button" id="load-more-projects" class="load-more-projects">加载更多（还有 ${hidden} 条）</button>`
+      : "");
   projectList.querySelectorAll("[data-project-id]").forEach((button) => {
     button.addEventListener("click", () => openProject(button.dataset.projectId));
   });
@@ -488,6 +504,10 @@ function renderProjects() {
   });
   projectList.querySelectorAll("[data-archive-project]").forEach((button) => {
     button.addEventListener("click", () => archiveProject(button.dataset.archiveProject));
+  });
+  projectList.querySelector("#load-more-projects")?.addEventListener("click", () => {
+    state.sidebarVisibleCount += SIDEBAR_PAGE_SIZE;
+    renderProjects();
   });
 }
 
@@ -7594,6 +7614,7 @@ async function initialize() {
     document.querySelector("#notice-close")?.addEventListener("click", hideNotice);
     projectFilterInput?.addEventListener("input", () => {
       state.projectFilter = projectFilterInput.value || "";
+      state.sidebarVisibleCount = SIDEBAR_PAGE_SIZE;
       renderProjects();
     });
     projectFilterInput?.addEventListener("keydown", (event) => {
@@ -7601,6 +7622,7 @@ async function initialize() {
       event.preventDefault();
       projectFilterInput.value = "";
       state.projectFilter = "";
+      state.sidebarVisibleCount = SIDEBAR_PAGE_SIZE;
       renderProjects();
     });
     document.querySelector("#export-backup").addEventListener("click", announceBackupExport);
