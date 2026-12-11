@@ -7,7 +7,7 @@ const state = {
   config: null,
   projects: [],
   projectFilter: "",
-  sidebarVisibleCount: 20,
+  sidebarVisibleCount: 10,
   series: [],
   brandKits: [],
   novels: [],
@@ -456,7 +456,7 @@ function addPendingUploads(fileList) {
   renderPendingAttachments();
 }
 
-const SIDEBAR_PAGE_SIZE = 20;
+const SIDEBAR_PAGE_SIZE = 10;
 
 function projectMatchesFilter(project, keyword) {
   if (!keyword) return true;

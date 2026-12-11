@@ -1273,7 +1273,7 @@ def test_browser_video_studio_modes_and_preflight(tmp_path, monkeypatch):
 
 
 def test_browser_sidebar_pagination_and_search(tmp_path, monkeypatch):
-    """侧栏历史对话：默认 20 条 + 加载更多 + 服务端查询过滤。"""
+    """侧栏历史对话：默认 10 条 + 加载更多 + 服务端查询过滤。"""
     base, server, server_thread, _application = start_isolated_app(tmp_path, monkeypatch)
     try:
         with sync_playwright() as playwright_api:
@@ -1281,7 +1281,7 @@ def test_browser_sidebar_pagination_and_search(tmp_path, monkeypatch):
             page = browser.new_page(viewport={"width": 1440, "height": 1000})
             page.set_default_timeout(10_000)
 
-            # 造 25 个对话，超过侧栏首屏 20 条。
+            # 造 25 个对话，超过侧栏首屏 10 条。
             for index in range(25):
                 response = page.request.post(
                     f"{base}/api/chat/sessions",
@@ -1292,12 +1292,15 @@ def test_browser_sidebar_pagination_and_search(tmp_path, monkeypatch):
             page.goto(base, wait_until="networkidle")
             expect(page.locator("#chat-input")).to_be_visible()
 
-            # 默认只显示 20 条，并出现「加载更多」。
-            expect(page.locator(".project-link")).to_have_count(20)
+            # 默认只显示 10 条，并出现「加载更多」。
+            expect(page.locator(".project-link")).to_have_count(10)
             more = page.locator("#load-more-projects")
             expect(more).to_be_visible()
-            expect(more).to_contain_text("还有 5 条")
+            expect(more).to_contain_text("还有 15 条")
             more.click()
+            expect(page.locator(".project-link")).to_have_count(20)
+            expect(page.locator("#load-more-projects")).to_contain_text("还有 5 条")
+            page.locator("#load-more-projects").click()
             expect(page.locator(".project-link")).to_have_count(25)
             expect(page.locator("#load-more-projects")).to_have_count(0)
 
