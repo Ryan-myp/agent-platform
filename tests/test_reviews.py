@@ -267,6 +267,6 @@ def test_review_api_is_same_origin_only_and_advertised_by_contract(tmp_path):
     )
     assert cross_origin.status_code == 403
     status = client.get("/api/system/status").json()
-    assert status["api_contract_version"] == API_CONTRACT_VERSION == 18
+    assert status["api_contract_version"] == API_CONTRACT_VERSION == 19
     assert "production_reviews" in status["features"]
     assert "review_revision_plans" in status["features"]

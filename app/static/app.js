@@ -1,7 +1,7 @@
 let videoJobPollTimer = null;
 let videoJobPollInFlight = false;
 let storageCleanupPreview = null;
-const EXPECTED_API_CONTRACT_VERSION = 18;
+const EXPECTED_API_CONTRACT_VERSION = 19;
 
 const state = {
   config: null,
@@ -3896,6 +3896,433 @@ function updateStudioReferencePreview() {
   preview.hidden = false;
 }
 
+// ---------- 视频创作台（统一多模式入口）----------
+let videoStudioPollTimer = null;
+
+function videoStudioState() {
+  if (!state.videoStudio) {
+    state.videoStudio = {
+      modes: [],
+      aspectRatios: [],
+      resolutions: [],
+      durations: [],
+      examples: [],
+      dailyLimit: 0,
+      maxPromptChars: 1200,
+      defaultProviderId: null,
+      loaded: false,
+      mode: "text",
+      prompt: "",
+      aspectRatio: "16:9",
+      resolution: "720p",
+      seconds: 5,
+      referenceImages: [],
+      sourceVideo: "",
+      clips: [],
+      clipCounts: {},
+      totalAll: 0,
+      jobs: [],
+      busy: false,
+      note: "",
+      noteError: false,
+      preflight: null,
+    };
+  }
+  return state.videoStudio;
+}
+
+function videoMode(vs, id) {
+  return vs.modes.find((m) => m.id === id) || null;
+}
+
+function vsFormatCost(value) {
+  if (value === null || value === undefined) return "";
+  return `¥${Number(value).toFixed(2)}`;
+}
+
+function videoStudioAssetChoices(vs) {
+  const mode = videoMode(vs, vs.mode);
+  const inputs = mode?.inputs || [];
+  if (inputs.includes("source_video")) {
+    const clips = vs.clips.filter((c) => c.asset_url && c.storage !== "unavailable");
+    if (!clips.length) return '<option value="">作品集里还没有可用视频</option>';
+    return clips.map((c) => `<option value="${escapeHTML(c.asset_url)}" ${vs.sourceVideo === c.asset_url ? "selected" : ""}>${escapeHTML((c.mode_label || "片段") + " · " + (c.prompt || "").slice(0, 22))}</option>`).join("");
+  }
+  const refs = vs.referenceImages;
+  if (!refs.length) return '<option value="">先在「图片创作」里生成一张图</option>';
+  return refs.map((url) => `<option value="${escapeHTML(url)}">${escapeHTML(url.split("/").pop())}</option>`).join("");
+}
+
+async function refreshVideoStudio() {
+  const vs = videoStudioState();
+  try {
+    const described = await api("/api/video-studio/modes");
+    vs.modes = described.modes || [];
+    vs.aspectRatios = described.aspect_ratios || [];
+    vs.resolutions = described.resolutions || [];
+    vs.durations = described.durations || [];
+    vs.examples = described.examples || [];
+    vs.dailyLimit = described.daily_media_limit || 0;
+    vs.maxPromptChars = described.max_prompt_chars || 1200;
+    vs.defaultProviderId = described.default_provider_id || null;
+    if (!vs.modes.some((m) => m.id === vs.mode)) vs.mode = "text";
+    const [clips, jobs] = await Promise.all([
+      api("/api/video-studio/clips"),
+      api("/api/video-studio/jobs"),
+    ]);
+    vs.clips = clips.clips || [];
+    vs.clipCounts = clips.counts || {};
+    vs.totalAll = clips.total_all || 0;
+    vs.jobs = jobs.jobs || [];
+    // 图片创作的作品集可作为图生视频 / 全局参考的素材来源。
+    try {
+      const images = await api("/api/images?limit=60");
+      vs.referenceImages = (images.images || [])
+        .filter((img) => img.asset_url && img.storage === "local")
+        .map((img) => img.asset_url);
+    } catch (_) {
+      vs.referenceImages = [];
+    }
+    vs.loaded = true;
+  } catch (error) {
+    vs.note = error.message;
+    vs.noteError = true;
+  }
+}
+
+const VS_MODE_ICONS = {
+  text: "✦",
+  image: "▧",
+  first_last: "⇥",
+  global_ref: "◎",
+  video_edit: "✎",
+  video_continue: "⇢",
+};
+
+function renderVideoStudio() {
+  const vs = videoStudioState();
+  state.viewMode = "video-studio";
+  workspace.classList.remove("chat-workspace");
+  document.querySelector("#top-title").textContent = "视频创作";
+  const viewToggle = document.querySelector("#view-toggle");
+  viewToggle.hidden = true;
+  viewToggle.disabled = true;
+  syncModelControl();
+  stopVideoStudioPolling();
+
+  const mode = videoMode(vs, vs.mode) || vs.modes[0];
+  const usable = vs.modes.filter((m) => m.supported).length;
+  const modeChips = vs.modes.map((m) => {
+    const status = m.supported ? (m.provider_ready ? "可用" : "待配置密钥") : "待接入";
+    return `
+    <button class="vs-mode-chip" type="button" data-vs-mode="${escapeHTML(m.id)}"
+      aria-pressed="${m.id === vs.mode}">
+      <span class="vs-mode-icon" aria-hidden="true">${VS_MODE_ICONS[m.id] || "▷"}</span>
+      <span class="vs-mode-body">
+        <strong>${escapeHTML(m.label)}</strong>
+        <small class="vs-mode-desc">${escapeHTML(m.description || "")}</small>
+      </span>
+      <span class="vs-mode-status ${m.supported ? (m.provider_ready ? "is-ready" : "is-waiting") : "is-soon"}">${status}</span>
+    </button>`;
+  }).join("");
+  const ratioOptions = (vs.aspectRatios.length ? vs.aspectRatios : ["16:9", "9:16", "1:1"])
+    .map((r) => `<option value="${escapeHTML(r)}" ${vs.aspectRatio === r ? "selected" : ""}>${escapeHTML(r)}</option>`).join("");
+  const resolutionOptions = (vs.resolutions.length ? vs.resolutions : ["480p", "720p", "1080p"])
+    .map((r) => `<option value="${escapeHTML(r)}" ${vs.resolution === r ? "selected" : ""}>${escapeHTML(r)}</option>`).join("");
+  const durationOptions = (vs.durations.length ? vs.durations : [5, 8, 10, 15])
+    .map((d) => `<option value="${d}" ${Number(vs.seconds) === Number(d) ? "selected" : ""}>${d} 秒</option>`).join("");
+  const exampleChips = vs.examples.map((ex) =>
+    `<button class="vs-example" type="button" data-vs-example="${escapeHTML(ex.prompt)}" data-vs-example-mode="${escapeHTML(ex.mode)}">
+      <span class="vs-example-mark" aria-hidden="true">↗</span>
+      <strong>${escapeHTML(ex.title)}</strong>
+      <small>${escapeHTML(ex.prompt.slice(0, 26))}…</small>
+    </button>`
+  ).join("");
+
+  let assetField = "";
+  if (mode && mode.inputs.includes("source_video")) {
+    assetField = `<label class="vs-asset" for="vs-source">源视频 <small>来自「视频创作」里已生成的片段</small>
+      <select id="vs-source">${videoStudioAssetChoices(vs)}</select></label>`;
+  } else if (mode && mode.inputs.length) {
+    const multi = mode.inputs.includes("reference_images") || mode.inputs.includes("last_frame");
+    assetField = `<label class="vs-asset" for="vs-ref">参考图 <small>${multi ? "选同一张即可；多主体可先各生成一张" : "作为画面起点"}</small>
+      <select id="vs-ref" ${multi ? "multiple size=\"3\"" : ""}>${videoStudioAssetChoices(vs)}</select></label>`;
+  }
+
+  const activeJob = vs.jobs.find((j) => ["queued", "submitting", "polling"].includes(j.status));
+  const jobStatus = activeJob ? `
+    <div class="vs-job" role="status" aria-live="polite">
+      <span class="vs-job-dot"></span>
+      <div><strong>${escapeHTML(activeJob.mode_label || activeJob.mode)} · ${escapeHTML(activeJob.provider_status || activeJob.status)}</strong>
+      <small>已查询 ${activeJob.poll_count || 0} 次 · 提交于 ${escapeHTML(activeJob.created_at || "")}</small></div>
+    </div>` : "";
+  const preflightNote = vs.preflight ? `
+    <div class="vs-preflight ${vs.preflight.can_submit ? "" : "is-error"}">
+      ${vs.preflight.can_submit
+        ? `<strong>可以生成</strong><span>${escapeHTML(vs.preflight.provider?.label || "")}${vs.preflight.estimated_cost_cny ? ` · 预计 ${vsFormatCost(vs.preflight.estimated_cost_cny)}（${escapeHTML(vs.preflight.cost_note)}）` : ""}</span>`
+        : `<strong>暂不可生成</strong><span>${escapeHTML((vs.preflight.problems || []).join("；"))}</span>`}
+    </div>` : "";
+
+  workspace.innerHTML = `<section class="vs-screen" aria-labelledby="vs-title">
+    <header class="vs-hero">
+      <div class="vs-hero-inner">
+        <p class="vs-kicker"><span class="vs-kicker-mark" aria-hidden="true"></span>VIDEO STUDIO · 多模式统一入口</p>
+        <h1 id="vs-title">一句话，选个模式，出一段能用的视频。</h1>
+        <p class="vs-subtitle">文生、图生、全局参考、风格重绘一次搞定。生成前先校验素材与供应商状态，能生成才提交，绝不空转扣费。</p>
+        <div class="vs-hero-stats">
+          <span><strong>${vs.modes.length}</strong> 种创作模式</span>
+          <span><strong>${usable}</strong> 种当前可用</span>
+          <span><strong>0</strong> 空转扣费</span>
+        </div>
+      </div>
+      <div class="vs-hero-film" aria-hidden="true"></div>
+    </header>
+
+    <form class="vs-form" id="vs-form">
+      <fieldset class="vs-modes">
+        <legend><span class="vs-step">01</span> 创作模式</legend>
+        <div class="vs-mode-grid">${modeChips}</div>
+      </fieldset>
+
+      <div class="vs-compose">
+        <div class="vs-compose-main">
+          <label class="vs-prompt" for="vs-prompt">
+            <span><span class="vs-step">02</span> 要生成什么 <small>⌘/Ctrl + Enter 直接生成</small></span>
+            <textarea id="vs-prompt" rows="4" maxlength="${vs.maxPromptChars}"
+              placeholder="${escapeHTML(mode?.example || "描述你想生成的画面、主体与运动")}">${escapeHTML(vs.prompt)}</textarea>
+          </label>
+
+          ${mode?.hint ? `<p class="vs-hint">${escapeHTML(mode.hint)}</p>` : ""}
+
+          ${assetField ? `<div class="vs-asset-row">${assetField}</div>` : ""}
+
+          <fieldset class="vs-params">
+            <legend><span class="vs-step">03</span> 输出参数</legend>
+            <div class="vs-param-row">
+              <label for="vs-ratio"><span>画幅</span><select id="vs-ratio">${ratioOptions}</select></label>
+              <label for="vs-resolution"><span>清晰度</span><select id="vs-resolution">${resolutionOptions}</select></label>
+              <label for="vs-seconds"><span>时长</span><select id="vs-seconds">${durationOptions}</select></label>
+            </div>
+          </fieldset>
+        </div>
+
+        <aside class="vs-compose-side">
+          <fieldset class="vs-examples">
+            <legend>灵感示例</legend>
+            <div class="vs-example-list">${exampleChips}</div>
+          </fieldset>
+          <div class="vs-preflight-slot">${preflightNote}${jobStatus}</div>
+        </aside>
+      </div>
+
+      <div class="vs-actions">
+        <button class="vs-generate" id="vs-generate" type="submit" ${vs.busy || !mode?.supported ? "disabled" : ""}>
+          <span aria-hidden="true">▶</span>${vs.busy ? "正在提交…" : "生成视频"}
+        </button>
+        <button class="vs-check" id="vs-check" type="button">检查能否生成</button>
+        <span class="vs-note${vs.noteError ? " is-error" : ""}" role="status" id="vs-note">${escapeHTML(vs.note || "")}</span>
+      </div>
+    </form>
+
+    <section class="vs-gallery-section" aria-labelledby="vs-gallery-title">
+      <header class="vs-gallery-heading">
+        <div>
+          <p class="section-kicker">GENERATED</p>
+          <h2 id="vs-gallery-title">作品集</h2>
+        </div>
+        <div class="vs-gallery-tools"><span id="vs-gallery-count">${vs.totalAll ? `共 ${vs.totalAll} 段成片` : ""}</span></div>
+      </header>
+      <div class="vs-gallery" id="vs-gallery">${videoClipsHTML(vs)}</div>
+    </section>
+  </section>`;
+
+  bindVideoStudioEvents();
+  if (activeJob) startVideoStudioPolling();
+}
+
+function videoClipsHTML(vs) {
+  if (!vs.clips.length) {
+    return `<div class="vs-empty">
+      <div class="vs-empty-reel" aria-hidden="true"><span>▶</span></div>
+      <h3>作品集还是空的</h3>
+      <p>选好模式、写好画面，点「生成视频」后成片会出现在这里，可在线预览、下载、复用。</p>
+    </div>`;
+  }
+  return `<div class="vs-clip-grid">${vs.clips.map((clip) => `
+    <article class="vs-clip-card">
+      ${clip.storage === "local"
+        ? `<video class="vs-clip-video" src="${escapeHTML(clip.asset_url)}" controls preload="metadata" playsinline></video>`
+        : `<div class="vs-clip-remote">成片仅在供应商远端链接（可能过期）</div>`}
+      <div class="vs-clip-meta">
+        <div class="vs-clip-head"><span class="vs-clip-tag">${escapeHTML(clip.mode_label || clip.mode)}</span></div>
+        <small>${escapeHTML((clip.prompt || "").slice(0, 48))}</small>
+        <div class="vs-clip-actions"><a class="vs-clip-download" href="${escapeHTML(clip.asset_url)}" download>↓ 下载成片</a></div>
+      </div>
+      ${clip.warning ? `<p class="vs-clip-warning">${escapeHTML(clip.warning)}</p>` : ""}
+    </article>`).join("")}</div>`;
+}
+
+function readVideoStudioForm() {
+  const vs = videoStudioState();
+  const promptEl = document.querySelector("#vs-prompt");
+  const ratioEl = document.querySelector("#vs-ratio");
+  const resolutionEl = document.querySelector("#vs-resolution");
+  const secondsEl = document.querySelector("#vs-seconds");
+  if (promptEl) vs.prompt = promptEl.value;
+  if (ratioEl) vs.aspectRatio = ratioEl.value;
+  if (resolutionEl) vs.resolution = resolutionEl.value;
+  if (secondsEl) vs.seconds = Number(secondsEl.value);
+  const refEl = document.querySelector("#vs-ref");
+  const sourceEl = document.querySelector("#vs-source");
+  if (refEl) vs.referenceImages = Array.from(refEl.selectedOptions).map((o) => o.value).filter(Boolean);
+  if (sourceEl) vs.sourceVideo = sourceEl.value;
+  return vs;
+}
+
+function bindVideoStudioEvents() {
+  workspace.querySelectorAll("[data-vs-mode]").forEach((button) => {
+    button.addEventListener("click", () => {
+      readVideoStudioForm();
+      const vs = videoStudioState();
+      vs.mode = button.dataset.vsMode;
+      vs.preflight = null;
+      vs.note = "";
+      vs.noteError = false;
+      // 模式切换后，图生类模式默认选第一张参考图。
+      const mode = videoMode(vs, vs.mode);
+      if (mode?.inputs.includes("reference_image") && vs.referenceImages.length) {
+        vs.referenceImages = [vs.referenceImages[0]];
+      }
+      renderVideoStudio();
+    });
+  });
+  workspace.querySelectorAll("[data-vs-example]").forEach((button) => {
+    button.addEventListener("click", () => {
+      const vs = readVideoStudioForm();
+      vs.prompt = button.dataset.vsExample;
+      vs.mode = button.dataset.vsExampleMode;
+      vs.preflight = null;
+      renderVideoStudio();
+    });
+  });
+  const form = workspace.querySelector("#vs-form");
+  if (form) {
+    form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      submitVideoStudio();
+    });
+    form.addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        event.preventDefault();
+        submitVideoStudio();
+      }
+    });
+  }
+  workspace.querySelector("#vs-check")?.addEventListener("click", runVideoStudioPreflight);
+}
+
+async function runVideoStudioPreflight() {
+  const vs = readVideoStudioForm();
+  const note = document.querySelector("#vs-note");
+  try {
+    vs.preflight = await api("/api/video-studio/preflight", {
+      method: "POST",
+      body: JSON.stringify({
+        mode: vs.mode,
+        prompt: vs.prompt,
+        reference_images: vs.referenceImages,
+        source_video: vs.sourceVideo,
+        seconds: vs.seconds,
+      }),
+    });
+    vs.note = "";
+    vs.noteError = false;
+    renderVideoStudio();
+  } catch (error) {
+    if (note) { note.textContent = error.message; note.classList.add("is-error"); }
+  }
+}
+
+async function submitVideoStudio() {
+  const vs = readVideoStudioForm();
+  if (vs.busy) return;
+  vs.busy = true;
+  const button = document.querySelector("#vs-generate");
+  if (button) { button.disabled = true; button.textContent = "正在提交…"; }
+  try {
+    const result = await api("/api/video-studio/generate", {
+      method: "POST",
+      body: JSON.stringify({
+        mode: vs.mode,
+        prompt: vs.prompt,
+        aspect_ratio: vs.aspectRatio,
+        resolution: vs.resolution,
+        seconds: vs.seconds,
+        reference_images: vs.referenceImages,
+        source_video: vs.sourceVideo,
+      }),
+    });
+    vs.note = result.cost_note ? `任务已排队 · ${result.cost_note}` : "任务已排队，成片会出现在作品集。";
+    vs.noteError = false;
+    vs.preflight = null;
+    await refreshVideoStudio();
+    renderVideoStudio();
+  } catch (error) {
+    vs.note = error.message;
+    vs.noteError = true;
+    vs.busy = false;
+    const note = document.querySelector("#vs-note");
+    if (note) { note.textContent = error.message; note.classList.add("is-error"); }
+    if (button) { button.disabled = false; button.textContent = "生成视频"; }
+  }
+}
+
+function startVideoStudioPolling() {
+  stopVideoStudioPolling();
+  videoStudioPollTimer = setInterval(async () => {
+    if (state.viewMode !== "video-studio") { stopVideoStudioPolling(); return; }
+    try {
+      const [jobs, clips] = await Promise.all([
+        api("/api/video-studio/jobs"),
+        api("/api/video-studio/clips"),
+      ]);
+      const vs = videoStudioState();
+      const wasBusy = vs.jobs.some((j) => ["queued", "submitting", "polling"].includes(j.status));
+      vs.jobs = jobs.jobs || [];
+      vs.clips = clips.clips || [];
+      vs.clipCounts = clips.counts || {};
+      vs.totalAll = clips.total_all || 0;
+      const stillBusy = vs.jobs.some((j) => ["queued", "submitting", "polling"].includes(j.status));
+      if (!stillBusy) {
+        vs.busy = false;
+        stopVideoStudioPolling();
+        const done = vs.jobs[0];
+        if (done?.status === "completed") { vs.note = "视频已生成，见下方作品集。"; vs.noteError = false; }
+        else if (done?.error) { vs.note = done.error; vs.noteError = true; }
+      } else if (!wasBusy) {
+        vs.busy = true;
+      }
+      renderVideoStudio();
+    } catch (_) { /* 轮询失败不打扰用户，下轮继续 */ }
+  }, 4000);
+}
+
+function stopVideoStudioPolling() {
+  if (videoStudioPollTimer) {
+    clearInterval(videoStudioPollTimer);
+    videoStudioPollTimer = null;
+  }
+}
+
+async function showVideoStudio() {
+  if (!(await ensureCanvasSavedBeforeNavigation())) return;
+  state.project = null;
+  state.viewStage = null;
+  state.chatMessages = [];
+  await refreshVideoStudio();
+  renderVideoStudio();
+}
+
 function renderImageStudio() {
   const studio = studioState();
   state.viewMode = "image-studio";
@@ -7218,6 +7645,7 @@ async function initialize() {
     document.querySelector("#rename-cancel").addEventListener("click", () => renameDialog.close());
     bindImageStudioEvents();
     document.querySelector("#open-image-studio")?.addEventListener("click", showImageStudio);
+    document.querySelector("#open-video-studio")?.addEventListener("click", showVideoStudio);
     document.querySelector("#open-records")?.addEventListener("click", showProductionRecords);
     document.querySelector("#open-series")?.addEventListener("click", showSeriesLibrary);
     document.querySelector("#open-brand-kits")?.addEventListener("click", showBrandKitLibrary);

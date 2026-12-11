@@ -126,5 +126,5 @@ def test_canvas_record_rejects_boolean_version():
 
 def test_canvas_is_advertised_by_api_contract(tmp_path):
     status = _client(tmp_path).get("/api/system/status").json()
-    assert status["api_contract_version"] == API_CONTRACT_VERSION == 18
+    assert status["api_contract_version"] == API_CONTRACT_VERSION == 19
     assert "manual_storyboard_canvas" in status["features"]

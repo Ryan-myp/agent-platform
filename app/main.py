@@ -104,6 +104,7 @@ from app.services.series import SeriesError, SeriesService
 from app.services.project_transfer import ProjectTransferError, ProjectTransferService
 from app.services.bgm import BgmError, BgmService
 from app.services.image_studio import ImageStudioError, ImageStudioService
+from app.services.video_studio import VideoStudioError, VideoStudioService
 from app.services.quality import QualityService
 from app.services.delivery import DeliveryPackageError, DeliveryService
 from app.services.batch_export import BatchExportError, BatchExportService
@@ -151,7 +152,7 @@ from app.skills.loader import SkillLoader
 from app.store import ProjectStore
 
 ROOT = Path(__file__).resolve().parent.parent
-API_CONTRACT_VERSION = 18
+API_CONTRACT_VERSION = 19
 _SECRET_PARAM_NAMES = {"api_key", "apikey", "authorization", "access_token", "refresh_token", "secret"}
 # API contract: fields returned by GET /api/projects?view=summary. Kept at module
 # level so the store can project them directly from SQLite and tests can assert
@@ -442,6 +443,10 @@ def create_app(
     image_studio = ImageStudioService(
         settings=current_settings, assets=assets, provider=image_provider, usage=usage
     )
+    # 视频创作台：统一多模式入口，复用默认视频模型；provider 在提交时按配置解析。
+    video_studio = VideoStudioService(
+        settings=current_settings, assets=assets, usage=usage, provider=video_provider
+    )
     backup_directory = current_settings.backup_dir or (
         current_settings.database_path.parent / "backups"
     )
@@ -471,12 +476,14 @@ def create_app(
         nonlocal server_started_at
         server_started_at = datetime.now(timezone.utc).isoformat()
         video_job_worker.start()
+        video_studio.start_worker()
         backup_scheduler.start()
         try:
             yield
         finally:
             backup_scheduler.stop()
             video_job_worker.stop()
+            video_studio.stop_worker()
 
     application = FastAPI(
         title="片场 · AI 视频创作台",
@@ -496,6 +503,7 @@ def create_app(
     application.state.delivery = delivery
     application.state.quality = quality
     application.state.image_studio = image_studio
+    application.state.video_studio = video_studio
     application.state.series_transfer = series_transfer
     application.state.novels = novels
     application.state.video_assembly = video_assembly
@@ -590,6 +598,7 @@ def create_app(
             VideoAssemblyError,
             NarrationError,
             ImageStudioError,
+            VideoStudioError,
             BgmError,
             ContactSheetError,
             BatchExportError,
@@ -628,7 +637,7 @@ def create_app(
             "server_started_at": server_started_at,
             "server_instance_id": server_instance_id,
             "python_version": sys.version.split()[0],
-            "features": ["series", "series_transfer", "brand_kits", "story_continuity_ledger", "episode_outlines", "longform_novels", "shot_asset_links", "local_video_assembly", "local_subtitles", "assembly_presets", "local_visual_assets", "quality_checks", "story_quality_review", "scheduled_backups", "media_gc", "diagnostics", "schema_versioning", "video_jobs", "content_revisions", "production_delivery", "production_reviews", "review_revision_plans", "manual_storyboard_canvas", "external_video_native_media", "reviewed_shot_keyframes", "task_center", "contact_sheet", "batch_export", "model_connection_test", "reference_palette", "image_submission_uncertainty", "workflow_media_submission_uncertainty", "video_output_localization_uncertainty", "image_output_localization_warnings", "audio_transcription_uncertainty_protection", "kern_python_sandbox"],
+            "features": ["series", "series_transfer", "brand_kits", "story_continuity_ledger", "episode_outlines", "longform_novels", "shot_asset_links", "local_video_assembly", "local_subtitles", "assembly_presets", "local_visual_assets", "quality_checks", "story_quality_review", "scheduled_backups", "media_gc", "diagnostics", "schema_versioning", "video_jobs", "content_revisions", "production_delivery", "production_reviews", "review_revision_plans", "manual_storyboard_canvas", "external_video_native_media", "reviewed_shot_keyframes", "task_center", "contact_sheet", "batch_export", "model_connection_test", "reference_palette", "image_submission_uncertainty", "workflow_media_submission_uncertainty", "video_output_localization_uncertainty", "image_output_localization_warnings", "audio_transcription_uncertainty_protection", "kern_python_sandbox", "video_studio"],
             "video_job_worker_running": video_job_worker.is_running,
         }
 
@@ -1536,6 +1545,47 @@ def create_app(
             reference_url=reference_url,
             count=payload.get("count", 1),
             confirm_uncertain=confirm_uncertain,
+        )
+
+    # ---------- 视频创作台（统一多模式入口）----------
+
+    @application.get("/api/video-studio/modes")
+    def video_studio_modes() -> dict[str, Any]:
+        return run(video_studio.describe)
+
+    @application.post("/api/video-studio/preflight")
+    def video_studio_preflight(payload: dict) -> dict[str, Any]:
+        return run(
+            video_studio.preflight,
+            mode=str(payload.get("mode") or "text"),
+            prompt=str(payload.get("prompt") or ""),
+            reference_images=payload.get("reference_images") or [],
+            source_video=payload.get("source_video") or "",
+            seconds=payload.get("seconds", 5),
+        )
+
+    @application.get("/api/video-studio/clips")
+    def video_studio_clips(limit: int = 30, offset: int = 0, mode: str | None = None) -> dict[str, Any]:
+        return run(video_studio.list_clips, limit=limit, offset=offset, mode=mode)
+
+    @application.get("/api/video-studio/jobs")
+    def video_studio_jobs() -> dict[str, Any]:
+        return run(video_studio.list_jobs)
+
+    @application.post("/api/video-studio/generate", status_code=201)
+    def generate_video_studio(payload: dict, request: Request) -> dict[str, Any]:
+        client_host = request.client.host if request.client else ""
+        if not _is_loopback(client_host) or not _is_same_origin_request(request):
+            raise HTTPException(status_code=403, detail="视频生成仅允许从本机工作台发起。")
+        return run(
+            video_studio.generate,
+            mode=str(payload.get("mode") or "text"),
+            prompt=str(payload.get("prompt") or ""),
+            aspect_ratio=str(payload.get("aspect_ratio") or "16:9"),
+            resolution=str(payload.get("resolution") or "720p"),
+            reference_images=payload.get("reference_images") or [],
+            source_video=str(payload.get("source_video") or ""),
+            seconds=payload.get("seconds", 5),
         )
 
     @application.post("/api/images/uncertain/resolve")

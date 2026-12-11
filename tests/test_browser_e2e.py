@@ -769,7 +769,7 @@ def test_browser_series_copy_quality_revisions_and_compatibility_diagnostics(tmp
             page.evaluate("showCompatibilityStatus({api_contract_version: 1, features: [], video_job_worker_running: false})")
             expect(page.locator("#compatibility-status")).to_contain_text("接口版本不兼容")
             expect(page.locator("#compatibility-status")).to_contain_text("后台工作线程未运行")
-            page.evaluate("showCompatibilityStatus({api_contract_version: 18, features: ['manual_storyboard_canvas', 'series', 'series_transfer', 'story_continuity_ledger', 'quality_checks', 'video_jobs', 'content_revisions', 'production_delivery', 'production_reviews', 'review_revision_plans', 'episode_outlines', 'longform_novels', 'shot_asset_links', 'local_video_assembly', 'local_subtitles', 'assembly_presets', 'local_visual_assets', 'story_quality_review', 'scheduled_backups', 'external_video_native_media', 'reviewed_shot_keyframes', 'brand_kits', 'image_submission_uncertainty', 'video_output_localization_uncertainty', 'image_output_localization_warnings', 'audio_transcription_uncertainty_protection', 'kern_python_sandbox'], video_job_worker_running: true, app_version: '0.2.0', server_started_at: '2025-01-01T00:00:00Z', server_instance_id: 'test-instance', python_version: '3.12.0'})")
+            page.evaluate("showCompatibilityStatus({api_contract_version: 19, features: ['manual_storyboard_canvas', 'series', 'series_transfer', 'story_continuity_ledger', 'quality_checks', 'video_jobs', 'content_revisions', 'production_delivery', 'production_reviews', 'review_revision_plans', 'episode_outlines', 'longform_novels', 'shot_asset_links', 'local_video_assembly', 'local_subtitles', 'assembly_presets', 'local_visual_assets', 'story_quality_review', 'scheduled_backups', 'external_video_native_media', 'reviewed_shot_keyframes', 'brand_kits', 'image_submission_uncertainty', 'video_output_localization_uncertainty', 'image_output_localization_warnings', 'audio_transcription_uncertainty_protection', 'kern_python_sandbox'], video_job_worker_running: true, app_version: '0.2.0', server_started_at: '2025-01-01T00:00:00Z', server_instance_id: 'test-instance', python_version: '3.12.0'})")
             expect(page.locator("#compatibility-status")).to_be_hidden()
 
             created_series = page.request.post(
@@ -1201,6 +1201,69 @@ def test_browser_brand_kit_library_is_keyboard_accessible_and_mobile_safe(tmp_pa
             assert not external_requests, external_requests
             assert not page_errors, page_errors
             assert not http_errors, http_errors
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_video_studio_modes_and_preflight(tmp_path, monkeypatch):
+    """视频创作台统一入口：侧栏可见、模式矩阵渲染、预检提示、移动端不溢出。"""
+    base, server, server_thread, _application = start_isolated_app(tmp_path, monkeypatch)
+    page_errors: list[str] = []
+    http_errors: list[tuple[int, str]] = []
+
+    def guard_route(route):
+        if route.request.url.startswith(base):
+            route.continue_()
+        else:
+            route.abort()
+
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 1000})
+            context.route("**/*", guard_route)
+            page = context.new_page()
+            page.set_default_timeout(10_000)
+            page.on("pageerror", lambda error: page_errors.append(str(error)))
+            page.on(
+                "response",
+                lambda response: http_errors.append((response.status, response.url))
+                if response.status >= 400 else None,
+            )
+            page.goto(base, wait_until="networkidle")
+
+            expect(page.get_by_role("button", name="视频创作")).to_be_visible()
+            page.get_by_role("button", name="视频创作").click()
+            expect(page.locator("#vs-title")).to_be_visible()
+            # 模式矩阵应渲染 6 种模式，待接入的也要如实显示。
+            expect(page.locator("[data-vs-mode]")).to_have_count(6)
+            expect(page.locator('[data-vs-mode="text"]')).to_contain_text("文生视频")
+            expect(page.locator('[data-vs-mode="first_last"]')).to_contain_text("待接入")
+
+            # 输入框与参数条可见。
+            expect(page.locator("#vs-prompt")).to_be_visible()
+            expect(page.locator("#vs-ratio")).to_be_visible()
+            expect(page.locator("#vs-seconds")).to_be_visible()
+
+            # 切到待接入模式时生成按钮禁用；切回文生视频应恢复。
+            page.locator('[data-vs-mode="video_continue"]').click()
+            expect(page.locator("#vs-generate")).to_be_disabled()
+            page.locator('[data-vs-mode="text"]').click()
+            expect(page.locator("#vs-generate")).to_be_enabled()
+
+            # 空提示词预检应给出「不可生成」提示，不触达供应商。
+            page.locator("#vs-prompt").fill("!!!")
+            page.get_by_role("button", name="检查能否生成").click()
+            expect(page.locator(".vs-preflight")).to_contain_text("暂不可生成")
+
+            page.set_viewport_size({"width": 390, "height": 844})
+            dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")
+            assert dimensions["document"] <= dimensions["viewport"] + 1, dimensions
+            assert not page_errors, page_errors
             browser.close()
     finally:
         server.should_exit = True
