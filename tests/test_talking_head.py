@@ -543,6 +543,18 @@ def test_drawtext_filter_uses_textfile_and_escapes_font(tmp_path: Path):
     assert (tmp_path / "screen-text.txt").read_text(encoding="utf-8") == "屏幕文字：A > B"
 
 
+def test_drawtext_filter_wraps_long_headline_to_fit_narrow_frame(tmp_path: Path):
+    service, _ = _service_with_portrait(tmp_path)
+    long_text = "三段式挂耳滤袋 · 无需额外器具 · 了解山野挂耳咖啡"
+    expression = service._drawtext_filter(long_text, 720, 1280, tmp_path)
+    if expression is None:
+        pytest.skip("本机没有可用中文字体")
+    wrapped = (tmp_path / "screen-text.txt").read_text(encoding="utf-8")
+    assert "\n" in wrapped
+    assert "".join(wrapped.split()) == "".join(long_text.split())
+    assert "line_spacing=" in expression
+
+
 def test_drawtext_filter_returns_none_for_blank_text(tmp_path: Path):
     service, _ = _service_with_portrait(tmp_path)
     assert service._drawtext_filter("   ", 1080, 1920, tmp_path) is None

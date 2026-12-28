@@ -145,3 +145,30 @@ def test_brand_video_render_success(tmp_path, monkeypatch):
         assert payload["asset_url"].endswith(".mp4")
         assert len(provider.calls) == 2
         assert payload["project"]["workflow"]["video"]["brand_video"]["segment_count"] == 2
+
+
+def test_brand_video_gate_and_render_forward_explicit_profile(tmp_path, monkeypatch):
+    app, provider = _app_with_stub(tmp_path)
+    _patch_renderer(app, monkeypatch)
+    seen: list[str] = []
+    monkeypatch.setattr(
+        app.state.brand_video,
+        "provider_resolver",
+        lambda profile_id: (seen.append(str(profile_id)), provider)[1],
+    )
+    with TestClient(app, client=("127.0.0.1", 54321)) as client:
+        project_id = _make_brand_project(client)
+        _inject_shots(client, project_id, monkeypatch, tmp_path)
+        gate = client.get(
+            f"/api/projects/{project_id}/brand-video/gate",
+            params={"profile_id": "agnes-agent-video-flash"},
+        )
+        assert gate.status_code == 200
+        rendered = client.post(
+            f"/api/projects/{project_id}/brand-video/render",
+            params={"profile_id": "agnes-agent-video-flash"},
+            headers={"Origin": "http://testserver"},
+        )
+        assert rendered.status_code == 200, rendered.text
+        assert seen == ["agnes-agent-video-flash", "agnes-agent-video-flash"]
+        assert provider.calls and len(provider.calls) == 2

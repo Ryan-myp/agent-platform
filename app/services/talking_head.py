@@ -314,22 +314,51 @@ class TalkingHeadService:
 
     @classmethod
     def _drawtext_filter(cls, text: str, width: int, height: int, workdir: Path) -> str | None:
-        """屏幕文字走 textfile，避免中文与标点在 drawtext 里被转义吃掉。"""
+        """屏幕文字走 textfile，避免中文与标点在 drawtext 里被转义吃掉。
+
+        按画幅宽度自动折行（最多两行，必要时缩字号），避免竖屏/横屏长要点被裁切。
+        """
         clean = " ".join((text or "").split())
         font = cls._font_path()
         if not clean or not font:
             return None
+
+        def visual_width(value: str) -> float:
+            return sum(1.0 if ord(char) > 127 else 0.55 for char in value)
+
+        size = max(28, min(88, round(height * 0.032 / 2) * 2))
+        usable = max(120.0, width * 0.86)
+        lines = [clean]
+        for _ in range(3):
+            capacity = max(6.0, usable / size)
+            if visual_width(clean) <= capacity * 2:
+                break
+            size = max(20, int(size * min(1.0, (capacity * 2) / max(1.0, visual_width(clean)))))
+        capacity = max(6.0, usable / size)
+        if visual_width(clean) > capacity:
+            lines = []
+            current = ""
+            for char in clean:
+                if current and visual_width(current + char) > capacity:
+                    lines.append(current.strip())
+                    current = char
+                else:
+                    current += char
+            if current.strip():
+                lines.append(current.strip())
+        else:
+            lines = [clean]
         handle = workdir / "screen-text.txt"
-        handle.write_text(clean, encoding="utf-8")
+        handle.write_text("\n".join(lines), encoding="utf-8")
 
         def esc(value: str) -> str:
             return value.replace("\\", "\\\\").replace(":", "\\:").replace("'", "")
 
-        size = max(28, min(88, round(height * 0.032 / 2) * 2))
         border = max(6, size // 4)
+        spacing = round(size * 0.25)
         return (
             f"drawtext=fontfile='{esc(font)}':textfile='{esc(str(handle))}':"
-            f"fontcolor=white:fontsize={size}:"
+            f"fontcolor=white:fontsize={size}:line_spacing={spacing}:"
             f"x=(w-text_w)/2:y=h*0.10:"
             f"box=1:boxcolor=black@0.45:boxborderw={border}"
         )

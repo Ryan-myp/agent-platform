@@ -1919,6 +1919,32 @@ def test_agnes_video_provider_creates_and_polls_async_task():
     assert requests[1].url.params["model_name"] == "agnes-video-2.5-flash"
 
 
+def test_agnes_video_poll_rate_limit_backs_off_without_resubmitting():
+    requests = []
+
+    def handler(request: httpx.Request):
+        requests.append(request)
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "task-2", "video_id": "video-2"})
+        if len([r for r in requests if r.method == "GET"]) == 1:
+            return httpx.Response(429, json={"code": 429, "message": "查询过于频繁"})
+        return httpx.Response(200, json={"status": "completed", "url": "https://media.example/final.mp4"})
+
+    catalog = ModelCatalog.load(CATALOG_PATH)
+    profile = catalog.resolve("agnes-video", "video")
+    client = httpx.Client(transport=httpx.MockTransport(handler))
+    provider = AgnesVideoProvider(profile, "test-key", client=client, sleep=lambda _: None)
+    result = provider.generate_video(project={
+        "brief": {"duration_seconds": 5},
+        "video_prompt": "A cinematic coffee ad",
+        "aspect_ratio": "9:16",
+    })
+
+    assert result["asset_url"] == "https://media.example/final.mp4"
+    assert len([r for r in requests if r.method == "POST"]) == 1
+    assert len([r for r in requests if r.method == "GET"]) == 2
+
+
 def test_chat_image_tool_creates_an_attachment(monkeypatch, tmp_path):
     import app.services.chat as chat_module
 

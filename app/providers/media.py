@@ -96,17 +96,33 @@ class VideoLocalizationError(VideoSubmissionUncertainError):
 
 
 def _poll_video_after_submission(provider: Any, provider_task_id: str) -> dict[str, Any]:
-    """A failed status query after submission is not proof the paid task failed."""
-    try:
-        return provider.poll_video(provider_task_id=provider_task_id)
-    except VideoSubmissionUncertainError:
-        raise
-    except Exception as exc:
-        raise VideoSubmissionUncertainError(
-            f"视频任务已提交（供应商任务 ID：{provider_task_id}），后续查询失败，当前状态未知。"
-            f"请核对供应商任务后再决定是否重试。原始错误：{exc}",
-            provider_task_id=provider_task_id,
-        ) from exc
+    """A failed status query after submission is not proof the paid task failed.
+
+    HTTP 429 / 频率限制只发生在只读状态查询上，退避后继续轮询；绝不重新提交
+    已受理的付费生成任务。
+    """
+    sleep = getattr(provider, "sleep", time.sleep)
+    for attempt in range(6):
+        try:
+            return provider.poll_video(provider_task_id=provider_task_id)
+        except VideoSubmissionUncertainError:
+            raise
+        except Exception as exc:
+            text = str(exc)
+            is_rate_limit = "429" in text or "过于频繁" in text or "rate limit" in text.lower()
+            if is_rate_limit and attempt < 5:
+                sleep(min(2 * (attempt + 1), 10))
+                continue
+            raise VideoSubmissionUncertainError(
+                f"视频任务已提交（供应商任务 ID：{provider_task_id}），后续查询失败，当前状态未知。"
+                f"请核对供应商任务后再决定是否重试。原始错误：{exc}",
+                provider_task_id=provider_task_id,
+            ) from exc
+    raise VideoSubmissionUncertainError(
+        f"视频任务已提交（供应商任务 ID：{provider_task_id}），状态查询持续被限流。"
+        "请核对供应商任务后再决定是否重试。",
+        provider_task_id=provider_task_id,
+    )
 
 
 class AssetStore:
@@ -481,7 +497,7 @@ class AgnesVideoProvider:
                 }
             if status["status"] == "failed":
                 raise MediaProviderError(f"Agnes 视频任务失败：{status.get('error') or '未知错误'}")
-            self.sleep(1.5)
+            self.sleep(3.0)
         raise VideoSubmissionUncertainError(
             f"Agnes 视频生成超过 {timeout} 秒仍未完成，供应商任务 ID：{task['provider_task_id']}。"
             "供应商任务可能仍在运行；请先核对状态和费用，再决定是否重试。",

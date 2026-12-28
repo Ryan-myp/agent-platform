@@ -21,7 +21,12 @@ class StubProvider:
         self.fail_message = fail_message
         self.uncertain = uncertain
         self.media_dir = Path(media_dir) if media_dir else Path("/tmp")
-        self.profile = type("P", (), {"model_id": "grok-imagine-video-H", "id": "aixinghuo-grok-video-3"})()
+        self.profile = type("P", (), {
+            "model_id": "grok-imagine-video-H",
+            "id": "aixinghuo-grok-video-3",
+            "adapter": "aixinghuo_grok_video",
+            "name": "AI 星火 Grok",
+        })()
 
     def generate_video(self, *, project):
         self.calls.append(project)
@@ -326,3 +331,50 @@ def test_render_409_error_points_to_readonly_diagnostic(tmp_path):
     assert "检查供应商状态" in str(exc.value)
     assert "不要重复提交付费任务" in str(exc.value)
     assert len(provider.calls) == 1
+
+
+def test_cached_raw_clip_is_reburned_with_subtitles(tmp_path):
+    vf_commands: list[list[str]] = []
+
+    def counting_runner(cmd, **kwargs):
+        if "-vf" in cmd:
+            vf_commands.append(cmd)
+        return _fake_runner(cmd, **kwargs)
+
+    service, store, assets, provider = _service(tmp_path, runner=counting_runner)
+    project = _project(store)
+    service.render(project["id"])
+    first_burns = len(vf_commands)
+    assert first_burns >= 2
+    assert len(provider.calls) == 2
+    service.render(project["id"])
+    assert len(provider.calls) == 2  # 第二次完全走缓存，不重复提交供应商
+    assert len(vf_commands) == first_burns * 2  # 缓存原始片段每次仍烧字幕
+
+
+def test_render_supports_explicit_agnes_profile_and_free_estimate(tmp_path):
+    agnes = StubProvider(media_dir=tmp_path / "media")
+    agnes.profile = type("P", (), {
+        "model_id": "agnes-video-2.5-flash",
+        "id": "agnes-agent-video-flash",
+        "adapter": "agnes_video",
+        "name": "Agnes Agent Video 2.5 Flash（限免）",
+        "params": {"unit_price_cny_per_second": 0},
+    })()
+    resolved: list[str] = []
+    service, store, assets, _ = _service(
+        tmp_path,
+        provider_resolver=lambda profile_id: (resolved.append(str(profile_id)), agnes)[1],
+    )
+    project = _project(store)
+    gate = BrandVideoService.gate(project, provider=agnes)
+    assert gate["estimate"]["estimated_cost_cny"] == 0
+    assert "限免" in gate["estimate"]["price_note"]
+
+    result = service.render(project["id"], "agnes-agent-video-flash")
+    assert resolved == ["agnes-agent-video-flash"]
+    assert result["provider"] == "agnes_video"
+    assert result["provider_label"] == "Agnes Agent Video 2.5 Flash（限免）"
+    assert result["profile_id"] == "agnes-agent-video-flash"
+    assert "不保证中文台词唇形同步" in result["quality_note"]
+    assert len(agnes.calls) == 2

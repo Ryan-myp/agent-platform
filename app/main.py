@@ -359,6 +359,16 @@ def _performance_video_provider(settings: Settings, assets: AssetStore) -> Any |
         return None
 
 
+def _explicit_video_provider(settings: Settings, assets: AssetStore, profile_id: str) -> Any:
+    """按显式 profile_id 解析视频供应商，用于品牌片等需要指定通道的任务。"""
+    from app.providers.media import create_video_provider
+
+    profile = settings.model_catalog.resolve(profile_id, "video")
+    if profile is None or not settings.profile_is_configured(profile):
+        raise BrandVideoError(f"视频模型 {profile_id} 不存在或未配置密钥。", 503)
+    return create_video_provider(profile, settings.api_key_for(profile), assets)
+
+
 def create_app(
     *,
     database_path: Path | None = None,
@@ -430,9 +440,14 @@ def create_app(
         lipsync=LocalLipSyncRenderer(LipSyncConfig.from_env()),
         default_mode="native",
     )
-    # 一键品牌片：复用默认视频模型（AI 星火 Grok）的原生画面与音轨
+    # 一键品牌片：默认复用视频台默认模型（Agnes 限免通道），可按 profile_id 切换供应商
     brand_video = BrandVideoService(
-        store, assets, video_provider or _performance_video_provider(current_settings, assets)
+        store,
+        assets,
+        video_provider or _performance_video_provider(current_settings, assets),
+        provider_resolver=lambda profile_id: _explicit_video_provider(
+            current_settings, assets, str(profile_id)
+        ),
     )
     reviews = ReviewService(store)
     storyboard_canvas = StoryboardCanvasService(store)
@@ -1936,21 +1951,26 @@ def create_app(
         return {**result, "project": decorate_project(run(workflow.get_project, project_id))}
 
     @application.get("/api/projects/{project_id}/brand-video/gate")
-    def brand_video_gate(project_id: str) -> dict:
+    def brand_video_gate(project_id: str, profile_id: str | None = None) -> dict:
         """一键品牌片生成前检查：只读门禁，不调用任何付费模型。"""
         project = run(workflow.get_project, project_id)
         if not project:
             raise HTTPException(status_code=404, detail="找不到这个项目。")
-        return BrandVideoService.gate(project)
+        try:
+            provider = brand_video.resolve_provider(profile_id)
+        except BrandVideoError as error:
+            raise HTTPException(status_code=error.status_code, detail=str(error)) from error
+        return BrandVideoService.gate(project, provider=provider)
 
     @application.post("/api/projects/{project_id}/brand-video/render")
     def render_brand_video(project_id: str, request: Request) -> dict:
-        """一键品牌片：逐镜用 AI 星火生成原生画面与音轨，烧字幕后拼接。"""
+        """一键品牌片：逐镜用指定视频模型生成画面与音轨，烧字幕后拼接。"""
         client_host = request.client.host if request.client else ""
         if not _is_loopback(client_host) or not _is_same_origin_request(request):
             raise HTTPException(status_code=403, detail="品牌片生成仅允许从本机工作台发起。")
+        profile_id = (request.query_params.get("profile_id") or "").strip() or None
         try:
-            result = run(brand_video.render, project_id)
+            result = run(brand_video.render, project_id, profile_id)
         except BrandVideoError as error:
             raise HTTPException(status_code=error.status_code, detail=str(error)) from error
         return {**result, "project": decorate_project(run(workflow.get_project, project_id))}

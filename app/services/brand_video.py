@@ -1,9 +1,11 @@
-"""一键品牌片编排：用 AI 星火（Grok）原生画面 + 音轨生成品牌宣传片。
+"""一键品牌片编排：按项目配置的视频模型逐镜生成品牌宣传片。
 
 和 ``talking_head`` 的 native 路线同源，但画面主体是**产品 / 场景**而不是
 固定出镜人：逐镜读取项目已确认的分镜任务（``scenes.shots``），把每镜的
-``video_prompt`` / ``voiceover`` / ``screen_text`` 交给视频模型一次生成画面、
-原生音轨与口型，再烧字幕、按序拼接。不做 TTS、不做 Wav2Lip。
+``video_prompt`` / ``voiceover`` / ``screen_text`` 交给视频模型一次生成画面
+与原生音轨，再烧字幕、按序拼接。不做 TTS、不做 Wav2Lip。
+默认走视频台的默认模型（当前为 Agnes Agent Plan 限免通道），也支持按 profile_id
+显式切换 AI 星火等已配置供应商。
 
 严格事实门禁沿用品牌推广约定（用户选择「沿用严格校验」）：
 - strict 模式下必须先补齐品牌资料包、已核实事实、受众、时长等开工条件；
@@ -33,18 +35,18 @@ from app.services.marketing import MarketingReadinessService
 from app.services.talking_head import TalkingHeadService
 from app.store import ProjectStore
 
-BRAND_CACHE_VERSION = "brand-v2"
+BRAND_CACHE_VERSION = "brand-v3"
 BRAND_MIN_SECONDS = 5
 BRAND_MAX_SECONDS = 12
 BRAND_CHARS_PER_SECOND = 4.5
-BRAND_ADAPTER = "aixinghuo_grok_video"
-# 只用于生成前提示，实际扣费以供应商账单为准。
+BRAND_SUPPORTED_ADAPTERS = ("agnes_video", "aixinghuo_grok_video")
+# 供应商未上报单价时的兜底参考值，实际扣费以供应商账单为准。
 BRAND_REFERENCE_PRICE_PER_SECOND = 0.56
 
 # 确定性事实风险规则：不调用模型，只做文本扫描，结果只作门禁与人工复核提示。
 ABSOLUTE_CLAIM_PATTERNS = (
-    # 「第一步 / 第一批」是步骤描述，不是功效承诺。
-    r"第一(?!步|时间|批|次|版|轮|章|季|集|类|种)",
+    # 「第一步 / 第一批 / 第一段」是步骤描述，不是功效承诺。
+    r"第一(?!步|时间|批|次|版|轮|章|季|集|类|种|段)",
     "唯一", "最好", "最佳", "最强", "100%", "百分百", "保证", "根治",
     "彻底解决", "永久", "国家级", "顶级", "零风险", "绝对",
 )
@@ -155,10 +157,12 @@ class BrandVideoService:
         *,
         runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
         cache_dir: Path | None = None,
+        provider_resolver: Callable[[str | None], Any] | None = None,
     ):
         self.store = store
         self.assets = assets
         self.provider = provider
+        self.provider_resolver = provider_resolver
         self.runner = runner
         database_path = Path(store.database_path)
         self.cache_dir = cache_dir or (
@@ -167,6 +171,31 @@ class BrandVideoService:
         )
         if self.cache_dir is not None:
             self.cache_dir.mkdir(parents=True, exist_ok=True)
+
+    # ---------- 供应商选择 ----------
+
+    def resolve_provider(self, profile_id: str | None = None) -> Any:
+        """按 profile_id 选择本次渲染用的视频供应商，未指定则用默认 provider。"""
+        if profile_id and self.provider_resolver is not None:
+            return self.provider_resolver(profile_id)
+        return self.provider
+
+    @staticmethod
+    def _provider_profile(provider: Any) -> Any:
+        return getattr(provider, "profile", None)
+
+    @classmethod
+    def _provider_params(cls, provider: Any) -> dict[str, Any]:
+        return dict(getattr(cls._provider_profile(provider), "params", {}) or {})
+
+    @classmethod
+    def _provider_label(cls, provider: Any) -> str:
+        profile = cls._provider_profile(provider)
+        return str(getattr(profile, "name", None) or getattr(profile, "id", None) or "视频模型")
+
+    @classmethod
+    def _provider_adapter(cls, provider: Any) -> str:
+        return str(getattr(cls._provider_profile(provider), "adapter", "") or "")
 
     # ---------- 门禁与切片 ----------
 
@@ -179,7 +208,7 @@ class BrandVideoService:
         return [item for item in raw if isinstance(item, dict)] if isinstance(raw, list) else []
 
     @classmethod
-    def gate(cls, project: dict[str, Any]) -> dict[str, Any]:
+    def gate(cls, project: dict[str, Any], *, provider: Any = None) -> dict[str, Any]:
         """生成前门禁：返回检查结果，不通过时 ``ready=False`` 并列出原因。"""
         if project.get("track") != "marketing" or project.get("mode") != "workflow":
             return {
@@ -218,11 +247,11 @@ class BrandVideoService:
             "warning": warning,
             "readiness": readiness,
             "fact_risks": fact_risks,
-            "estimate": cls.estimate(project),
+            "estimate": cls.estimate(project, provider=provider),
         }
 
     @classmethod
-    def estimate(cls, project: dict[str, Any]) -> dict[str, Any]:
+    def estimate(cls, project: dict[str, Any], *, provider: Any = None) -> dict[str, Any]:
         """只读估算：与 render 使用同一套切片与时长规则，不调用供应商。"""
         segment_count = 0
         seconds = 0
@@ -233,14 +262,23 @@ class BrandVideoService:
                     BRAND_MIN_SECONDS,
                     min(BRAND_MAX_SECONDS, math.ceil(len(spoken) / BRAND_CHARS_PER_SECOND)),
                 )
+        params = cls._provider_params(provider) if provider is not None else {}
+        raw_price = params.get("unit_price_cny_per_second")
+        try:
+            price = float(raw_price) if raw_price is not None else BRAND_REFERENCE_PRICE_PER_SECOND
+        except (TypeError, ValueError):
+            price = BRAND_REFERENCE_PRICE_PER_SECOND
+        label = cls._provider_label(provider) if provider is not None else "默认视频模型"
+        if price <= 0:
+            note = f"参考价 ¥0.00/秒（{label} 限免或套餐 Credits 抵扣），以控制台账单为准"
+        else:
+            note = f"参考价 ¥{price:.2f}/秒（{label}），实际以供应商账单为准"
         return {
             "segment_count": segment_count,
             "estimated_seconds": seconds,
-            "estimated_cost_cny": round(seconds * BRAND_REFERENCE_PRICE_PER_SECOND, 2),
-            "price_note": (
-                f"参考价 ¥{BRAND_REFERENCE_PRICE_PER_SECOND:.2f}/秒（H 档 720p），"
-                "实际以供应商账单为准"
-            ),
+            "estimated_cost_cny": round(seconds * price, 2),
+            "provider": label,
+            "price_note": note,
         }
 
     @staticmethod
@@ -280,10 +318,16 @@ class BrandVideoService:
 
     # ---------- 缓存 ----------
 
-    def _provider_fingerprint(self) -> str:
+    def _provider_fingerprint(self, provider: Any = None) -> str:
         """同一提示词在不同供应商地址下不复用缓存片段。"""
-        client = getattr(self.provider, "client", None)
-        base = getattr(client, "base_url", "") or getattr(self.provider, "base_url", "")
+        active = provider if provider is not None else self.provider
+        profile = self._provider_profile(active)
+        client = getattr(active, "client", None)
+        base = (
+            getattr(profile, "base_url", "")
+            or getattr(active, "base_url", "")
+            or getattr(client, "base_url", "")
+        )
         return str(base or "")
 
     @staticmethod
@@ -344,15 +388,16 @@ class BrandVideoService:
         )
         return "。".join(part.rstrip("。") for part in parts if part) + "。"
 
-    def _materialize(self, url: str, target: Path) -> str | None:
+    def _materialize(self, url: str, target: Path, provider: Any = None) -> str | None:
         """把 provider 返回的视频地址落到本地；成功返回 None。"""
+        active = provider if provider is not None else self.provider
         try:
             parsed = urlparse(url)
             if parsed.scheme in {"http", "https"}:
                 import httpx
 
-                response = self.provider.client.get(
-                    url, headers=getattr(self.provider, "_headers", lambda: {})(),
+                response = active.client.get(
+                    url, headers=getattr(active, "_headers", lambda: {})(),
                     timeout=httpx.Timeout(300.0, connect=30.0),
                 )
                 response.raise_for_status()
@@ -401,18 +446,39 @@ class BrandVideoService:
         except (subprocess.SubprocessError, ValueError, OSError):
             return 0.0
 
+    def _probe_dimensions(self, path: Path) -> tuple[int, int]:
+        ffmpeg = self._find_ffmpeg()
+        ffprobe = str(Path(ffmpeg).with_name("ffprobe"))
+        if not Path(ffprobe).exists():
+            ffprobe = shutil.which("ffprobe") or ""
+        if not ffprobe:
+            return 1080, 1920
+        try:
+            result = self.runner(
+                [ffprobe, "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height",
+                 "-of", "csv=p=0:s=x", str(path)],
+                capture_output=True, text=True, timeout=30, check=False,
+            )
+            width_text, height_text = (result.stdout or "").strip().split("x", 1)
+            return max(320, int(width_text)), max(320, int(height_text))
+        except (subprocess.SubprocessError, ValueError, OSError, AttributeError):
+            return 1080, 1920
+
     def _burn_subtitles(
         self, clip: Path, spoken: str, screen_text: str, workdir: Path, index: int,
     ) -> Path:
         """顶部要点 + 底部逐句台词，一次转码；失败回原片段。"""
         duration = self._probe_duration(clip)
+        width, height = self._probe_dimensions(clip)
         expressions: list[str] = []
         if screen_text:
-            top = TalkingHeadService._drawtext_filter(screen_text, 1080, 1920, workdir)
+            top = TalkingHeadService._drawtext_filter(screen_text, width, height, workdir)
             if top:
                 expressions.append(top)
         bottom = TalkingHeadService._dialogue_subtitle_filter(
-            spoken, duration, workdir, prefix=f"brand-{index:02d}"
+            spoken, duration, workdir, width=width, height=height,
+            prefix=f"brand-{index:02d}",
         )
         if bottom:
             expressions.append(bottom)
@@ -454,22 +520,25 @@ class BrandVideoService:
     def _render_one(
         self, project: dict[str, Any], shot: dict[str, Any], spoken: str,
         screen_text: str, seconds: int, workdir: Path, index: int,
+        *, provider: Any = None,
     ) -> tuple[Path, bool]:
         """返回一个切片路径与「是否命中缓存」标记。"""
+        active = provider if provider is not None else self.provider
         prompt = self._prompt_for_shot(project, shot)
-        profile = getattr(self.provider, "profile", None)
+        profile = self._provider_profile(active)
         model_id = str(getattr(profile, "model_id", "") or getattr(profile, "id", "") or "")
         key = self._cache_key(
             self._portrait_hash(project), prompt, spoken, screen_text, seconds, model_id,
-            str(shot.get("aspect_ratio") or "9:16"), self._provider_fingerprint(),
+            str(shot.get("aspect_ratio") or "9:16"), self._provider_fingerprint(active),
         )
         cached = self._cached_clip(key)
         if cached is not None:
             target = workdir / f"brand-{index:02d}.mp4"
             target.write_bytes(cached.read_bytes())
+            target = self._burn_subtitles(target, spoken, screen_text, workdir, index)
             return target, True
         try:
-            result = self.provider.generate_video(project={
+            result = active.generate_video(project={
                 "video_prompt": prompt,
                 "dialogue": spoken,
                 "voiceover": spoken,
@@ -497,11 +566,12 @@ class BrandVideoService:
         if not url:
             raise BrandVideoError(f"第 {index} 个镜头生成完成但没有返回视频地址。", 502)
         target = workdir / f"brand-{index:02d}.mp4"
-        note = self._materialize(url, target)
+        note = self._materialize(url, target, active)
         if note:
             raise BrandVideoError(f"第 {index} 个镜头{note}", 502)
-        target = self._burn_subtitles(target, spoken, screen_text, workdir, index)
+        # 缓存未烧字幕的原始片段：字幕样式迭代时无需重跑付费生成。
         self._remember_clip(key, target)
+        target = self._burn_subtitles(target, spoken, screen_text, workdir, index)
         return target, False
 
     @staticmethod
@@ -517,19 +587,20 @@ class BrandVideoService:
 
     # ---------- 主流程 ----------
 
-    def render(self, project_id: str) -> dict[str, Any]:
+    def render(self, project_id: str, profile_id: str | None = None) -> dict[str, Any]:
+        provider = self.resolve_provider(profile_id)
         project = self.store.get(project_id)
         if not project:
             raise BrandVideoError("找不到这个创作项目。", 404)
-        gate = self.gate(project)
+        gate = self.gate(project, provider=provider)
         if not gate["ready"]:
             raise BrandVideoError(
                 "品牌片尚未满足生成条件：" + "、".join(gate["blocking"])
                 + "。请先补齐品牌资料与真实产品证据；本次未调用供应商。", 409,
             )
-        if not getattr(self.provider, "ready", False):
+        if not getattr(provider, "ready", False):
             raise BrandVideoError(
-                "AI 星火视频模型尚未配置 API Key，请在模型配置中填写。", 503,
+                f"{self._provider_label(provider)} 尚未配置 API Key，请在模型配置中填写。", 503,
             )
         shots = self._shots(project)
         cta = str((project.get("brief") or {}).get("cta") or "").strip()
@@ -568,7 +639,8 @@ class BrandVideoService:
                     ):
                         headline = f"{headline} · {cta}".strip(" ·") if headline else cta
                     clip, was_cached = self._render_one(
-                        project, shot, spoken, headline, seconds, workdir, index
+                        project, shot, spoken, headline, seconds, workdir, index,
+                        provider=provider,
                     )
                     if was_cached:
                         cached_segments += 1
@@ -580,20 +652,36 @@ class BrandVideoService:
             duration = self._probe_duration(final)
             asset_url = self.assets.save(final.read_bytes(), ".mp4")
 
+        adapter = self._provider_adapter(provider)
+        if adapter == "aixinghuo_grok_video":
+            quality_note = (
+                "画面、声音与口型由 AI 星火视频模型一次生成，无后期唇形贴图；"
+                "只烧字幕并按镜头拼接。音色为模型原生音色，镜头间形象可能轻微漂移。"
+            )
+        elif adapter == "agnes_video":
+            quality_note = (
+                "画面与原生音轨由 Agnes 视频模型一次生成；只烧字幕并按镜头拼接。"
+                "该通道不保证中文台词唇形同步，镜头间主体可能轻微漂移，请播放复核后再验收。"
+            )
+        else:
+            quality_note = (
+                "画面与音轨由视频模型一次生成，只烧字幕并按镜头拼接；"
+                "镜头间形象可能轻微漂移，请播放复核后再验收。"
+            )
         result = {
             "asset_url": asset_url,
             "mode": "brand_video",
-            "provider": "aixinghuo_grok_video",
+            "provider": adapter or self._provider_label(provider),
+            "provider_label": self._provider_label(provider),
+            "provider_adapter": adapter,
+            "profile_id": str(getattr(self._provider_profile(provider), "id", "") or ""),
             "shot_count": shot_count,
             "segment_count": len(clips),
             "cached_segments": cached_segments,
             "narration_seconds": duration,
             "cta": cta,
             "simulated": False,
-            "quality_note": (
-                "画面、声音与口型由 AI 星火视频模型一次生成，无后期唇形贴图；"
-                "只烧字幕并按镜头拼接。音色为模型原生音色，镜头间形象可能轻微漂移。"
-            ),
+            "quality_note": quality_note,
         }
         project = self.store.get(project_id)
         video = project.setdefault("workflow", {}).setdefault("video", {})

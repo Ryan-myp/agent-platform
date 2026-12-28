@@ -2365,10 +2365,10 @@ function renderBrandVideoPanel(project) {
     (key) => MARKETING_READINESS_LABELS[key] || key,
   );
   return `<section class="talking-head-panel brand-video-panel" aria-labelledby="brand-video-panel-title">
-    <div class="scene-plan-heading"><div><p class="section-kicker">AI 星火 · 一键品牌片</p><h3 id="brand-video-panel-title">${output ? "品牌片已生成" : "一键生成品牌宣传片"}</h3></div><span>${output ? "已有成片" : "等待生成"}</span></div>
+    <div class="scene-plan-heading"><div><p class="section-kicker">${escapeHTML(String(gate?.estimate?.provider || output?.provider_label || output?.provider || "视频模型"))} · 一键品牌片</p><h3 id="brand-video-panel-title">${output ? "品牌片已生成" : "一键生成品牌宣传片"}</h3></div><span>${output ? "已有成片" : "等待生成"}</span></div>
     <div class="talking-head-panel-body">
       <div class="talking-head-controls">
-        <p class="form-note">按已确认的镜头任务逐镜生成：AI 星火一次产出产品 / 场景画面、原生声音与字幕，再自动拼接。不另做 TTS，也不伪造产品界面；结尾只落一个 CTA。</p>
+        <p class="form-note">按已确认的镜头任务逐镜生成：视频模型一次产出产品 / 场景画面与原生音轨，再烧字幕自动拼接。不另做 TTS，也不伪造产品界面；结尾只落一个 CTA。</p>
         ${shots.length ? `<p class="form-note">检测到 ${shots.length} 个镜头任务；生成前会再检查品牌资料、真实演示与已确认分镜。</p>` : '<p class="form-note">还没有镜头任务，请先在下面的创作步骤里完成脚本、分镜与镜头任务，再回来一键出片。</p>'}
         ${gate?.estimate?.segment_count ? `<p class="form-note">预计生成 ${escapeHTML(String(gate.estimate.segment_count))} 段 / 约 ${escapeHTML(String(gate.estimate.estimated_seconds))} 秒；${escapeHTML(gate.estimate.price_note || "费用以供应商账单为准")}</p>` : ""}
         ${(gate?.fact_risks || []).filter((risk) => risk.severity === "warning").slice(0, 2).map((risk) => `<p class="form-note">${escapeHTML(risk.title)}：${escapeHTML(risk.message)}</p>`).join("")}
@@ -2380,7 +2380,7 @@ function renderBrandVideoPanel(project) {
       </div>
     </div>
     ${finalUrl ? `<div class="video-preview"><video controls preload="metadata" src="${escapeHTML(finalUrl)}" aria-label="品牌宣传片成片"></video>
-      <p>${escapeHTML(String(output.provider || "AI 星火"))} · ${escapeHTML(String(output.segment_count ?? output.shot_count ?? 0))} 段${output.cached_segments ? ` · 复用 ${escapeHTML(String(output.cached_segments))} 段缓存` : ""} · ${escapeHTML(String(output.narration_seconds ?? ""))} 秒${output.simulated ? " · 仅链路验收，不可发布" : ""}</p>
+      <p>${escapeHTML(String(output.provider_label || output.provider || "视频模型"))} · ${escapeHTML(String(output.segment_count ?? output.shot_count ?? 0))} 段${output.cached_segments ? ` · 复用 ${escapeHTML(String(output.cached_segments))} 段缓存` : ""} · ${escapeHTML(String(output.narration_seconds ?? ""))} 秒${output.simulated ? " · 仅链路验收，不可发布" : ""}</p>
       <p class="form-note">${escapeHTML(output.quality_note || "")}</p></div>` : ""}
   </section>`;
 }
