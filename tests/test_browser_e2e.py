@@ -1326,3 +1326,58 @@ def test_browser_sidebar_pagination_and_search(tmp_path, monkeypatch):
         server_thread.join(timeout=5)
 
     assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"
+
+
+def test_browser_brand_video_provider_selector(tmp_path, monkeypatch):
+    """一键品牌片面板：供应商可手动切换，费用估算随供应商刷新且不自动提交付费任务。"""
+    base, server, server_thread, application = start_isolated_app(tmp_path, monkeypatch)
+    try:
+        with sync_playwright() as playwright_api:
+            browser = playwright_api.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.set_default_timeout(10_000)
+            gate_requests: list[str] = []
+            page.on("request", lambda req: gate_requests.append(req.url)
+                    if "/brand-video/gate" in req.url else None)
+
+            page.goto(base, wait_until="networkidle")
+            created = page.request.post(f"{base}/api/projects", data={
+                "track": "marketing", "business": "精品挂耳咖啡", "product": "山野挂耳咖啡",
+                "audience": "上班族", "product_facts": "每包 10g 单品豆现磨",
+                "cta": "了解冲煮方式", "duration_seconds": 18,
+            })
+            assert created.status == 201, created.text()
+            project = created.json()
+            project["active_stage"] = "video"
+            project["workflow"]["scenes"] = {"status": "approved"}
+            project["workflow"]["product_demo"] = {"source_url": "/media/demo.mp4", "steps": []}
+            project["workflow"]["video"]["shots"] = [{
+                "shot_id": "S01", "asset_kind": "generated_broll", "aspect_ratio": "9:16",
+                "duration_seconds": 5, "voiceover": "办公室里，也想认真冲一杯咖啡。",
+                "screen_text": "想认真冲咖啡", "video_prompt": "清晨桌面与白色陶瓷杯",
+            }]
+            application.state.workflow.store.save(project)
+            page.reload(wait_until="networkidle")
+            page.locator(f'.project-link[data-project-id="{project["id"]}"]').click()
+            page.locator("#view-toggle").click()
+
+            selector = page.locator("#brand-video-provider")
+            expect(selector).to_be_visible()
+            assert selector.locator("option").count() > 1
+            expect(page.locator(".brand-video-panel")).to_contain_text("Agnes Agent Video 2.5 Flash")
+
+            # 手动切到付费 1080P 供应商：只读门禁应带上 profile_id 并刷新参考费用。
+            selector.select_option("agnes-agent-video-3")
+            expect(page.locator(".brand-video-panel")).to_contain_text("¥0.58/秒")
+            assert any("profile_id=agnes-agent-video-3" in url for url in gate_requests)
+            assert not any("/brand-video/render" in url for url in gate_requests)
+
+            # 切回默认供应商，费用预估恢复限免。
+            selector.select_option("")
+            expect(page.locator(".brand-video-panel")).to_contain_text("参考价 ¥0.00/秒")
+            browser.close()
+    finally:
+        server.should_exit = True
+        server_thread.join(timeout=5)
+
+    assert not server_thread.is_alive(), "Isolated E2E server did not stop cleanly"

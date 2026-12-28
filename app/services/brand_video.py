@@ -270,7 +270,7 @@ class BrandVideoService:
             price = BRAND_REFERENCE_PRICE_PER_SECOND
         label = cls._provider_label(provider) if provider is not None else "默认视频模型"
         if price <= 0:
-            note = f"参考价 ¥0.00/秒（{label} 限免或套餐 Credits 抵扣），以控制台账单为准"
+            note = "参考价 ¥0.00/秒（当前供应商限免或套餐 Credits 抵扣），以控制台账单为准"
         else:
             note = f"参考价 ¥{price:.2f}/秒（{label}），实际以供应商账单为准"
         return {
