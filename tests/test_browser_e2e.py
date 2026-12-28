@@ -1248,6 +1248,8 @@ def test_browser_video_studio_modes_and_preflight(tmp_path, monkeypatch):
             expect(page.locator("#vs-prompt")).to_be_visible()
             expect(page.locator("#vs-ratio")).to_be_visible()
             expect(page.locator("#vs-seconds")).to_be_visible()
+            expect(page.locator("#vs-provider")).to_be_visible()
+            assert page.locator("#vs-provider option").count() > 1
 
             # 切到待接入模式时生成按钮禁用；切回文生视频应恢复。
             page.locator('[data-vs-mode="video_continue"]').click()
@@ -1259,6 +1261,12 @@ def test_browser_video_studio_modes_and_preflight(tmp_path, monkeypatch):
             page.locator("#vs-prompt").fill("!!!")
             page.get_by_role("button", name="检查能否生成").click()
             expect(page.locator(".vs-preflight")).to_contain_text("暂不可生成")
+
+            # 有效提示词预检应展示当前供应商与可切换备选。
+            page.locator("#vs-prompt").fill("一只橘猫在窗台上伸懒腰，阳光洒进房间")
+            page.get_by_role("button", name="检查能否生成").click()
+            expect(page.locator(".vs-preflight")).to_contain_text("可以生成")
+            expect(page.locator("[data-vs-alt-provider]").first).to_be_visible()
 
             page.set_viewport_size({"width": 390, "height": 844})
             dimensions = page.evaluate("({viewport: innerWidth, document: document.documentElement.scrollWidth})")

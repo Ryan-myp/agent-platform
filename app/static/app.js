@@ -3930,6 +3930,8 @@ function videoStudioState() {
       dailyLimit: 0,
       maxPromptChars: 1200,
       defaultProviderId: null,
+      providers: [],
+      profileId: null,
       loaded: false,
       mode: "text",
       prompt: "",
@@ -3985,6 +3987,8 @@ async function refreshVideoStudio() {
     vs.dailyLimit = described.daily_media_limit || 0;
     vs.maxPromptChars = described.max_prompt_chars || 1200;
     vs.defaultProviderId = described.default_provider_id || null;
+    vs.providers = described.providers || [];
+    if (vs.profileId && !vs.providers.some((p) => p.id === vs.profileId)) vs.profileId = null;
     if (!vs.modes.some((m) => m.id === vs.mode)) vs.mode = "text";
     const [clips, jobs] = await Promise.all([
       api("/api/video-studio/clips"),
@@ -4058,6 +4062,9 @@ function renderVideoStudio() {
       <small>${escapeHTML(ex.prompt.slice(0, 26))}…</small>
     </button>`
   ).join("");
+  const modeProviders = vs.providers.filter((p) => (p.modes || []).includes(vs.mode));
+  const providerOptions = `<option value="">默认供应商</option>` +
+    modeProviders.map((p) => `<option value="${escapeHTML(p.id)}" ${vs.profileId === p.id ? "selected" : ""}>${escapeHTML(p.label)}</option>`).join("");
 
   let assetField = "";
   if (mode && mode.inputs.includes("source_video")) {
@@ -4079,8 +4086,20 @@ function renderVideoStudio() {
   const preflightNote = vs.preflight ? `
     <div class="vs-preflight ${vs.preflight.can_submit ? "" : "is-error"}">
       ${vs.preflight.can_submit
-        ? `<strong>可以生成</strong><span>${escapeHTML(vs.preflight.provider?.label || "")}${vs.preflight.estimated_cost_cny ? ` · 预计 ${vsFormatCost(vs.preflight.estimated_cost_cny)}（${escapeHTML(vs.preflight.cost_note)}）` : ""}</span>`
+        ? `<strong>可以生成</strong><span>${escapeHTML(vs.preflight.provider?.label || "")}${vs.preflight.estimated_cost_cny !== null && vs.preflight.estimated_cost_cny !== undefined ? ` · ${vsFormatCost(vs.preflight.estimated_cost_cny)}（${escapeHTML(vs.preflight.cost_note)}）` : ""}</span>`
         : `<strong>暂不可生成</strong><span>${escapeHTML((vs.preflight.problems || []).join("；"))}</span>`}
+      ${(vs.preflight.alternatives || []).length ? `
+        <div class="vs-alt-row"><span>可切换</span>${vs.preflight.alternatives.map((alt) =>
+          `<button class="vs-alt-btn" type="button" data-vs-alt-provider="${escapeHTML(alt.id)}">${escapeHTML(alt.label)}${alt.estimated_cost_cny !== null && alt.estimated_cost_cny !== undefined ? ` · ${vsFormatCost(alt.estimated_cost_cny)}` : ""}</button>`
+        ).join("")}</div>` : ""}
+    </div>` : "";
+  const failedJob = vs.jobs.find((j) => j.status === "failed" && (j.suggested_alternatives || []).length);
+  const retryNote = failedJob ? `
+    <div class="vs-retry-row" role="status">
+      <p>${escapeHTML((failedJob.error || "生成失败").slice(0, 140))}</p>
+      <div>${failedJob.suggested_alternatives.map((alt) =>
+        `<button class="vs-alt-btn" type="button" data-vs-retry-provider="${escapeHTML(alt.id)}">改用 ${escapeHTML(alt.label)} 手动重试</button>`
+      ).join("")}</div>
     </div>` : "";
 
   workspace.innerHTML = `<section class="vs-screen" aria-labelledby="vs-title">
@@ -4123,6 +4142,7 @@ function renderVideoStudio() {
               <label for="vs-resolution"><span>清晰度</span><select id="vs-resolution">${resolutionOptions}</select></label>
               <label for="vs-seconds"><span>时长</span><select id="vs-seconds">${durationOptions}</select></label>
             </div>
+            ${modeProviders.length ? `<label class="vs-provider-select" for="vs-provider"><span>生成供应商</span><select id="vs-provider">${providerOptions}</select></label>` : ""}
           </fieldset>
         </div>
 
@@ -4131,7 +4151,7 @@ function renderVideoStudio() {
             <legend>灵感示例</legend>
             <div class="vs-example-list">${exampleChips}</div>
           </fieldset>
-          <div class="vs-preflight-slot">${preflightNote}${jobStatus}</div>
+          <div class="vs-preflight-slot">${preflightNote}${jobStatus}${retryNote}</div>
         </aside>
       </div>
 
@@ -4196,6 +4216,8 @@ function readVideoStudioForm() {
   const sourceEl = document.querySelector("#vs-source");
   if (refEl) vs.referenceImages = Array.from(refEl.selectedOptions).map((o) => o.value).filter(Boolean);
   if (sourceEl) vs.sourceVideo = sourceEl.value;
+  const providerEl = document.querySelector("#vs-provider");
+  if (providerEl) vs.profileId = providerEl.value || null;
   return vs;
 }
 
@@ -4239,6 +4261,19 @@ function bindVideoStudioEvents() {
     });
   }
   workspace.querySelector("#vs-check")?.addEventListener("click", runVideoStudioPreflight);
+  workspace.querySelectorAll("[data-vs-alt-provider]").forEach((button) => {
+    button.addEventListener("click", () => {
+      readVideoStudioForm();
+      const vs = videoStudioState();
+      vs.profileId = button.dataset.vsAltProvider;
+      vs.preflight = null;
+      renderVideoStudio();
+      runVideoStudioPreflight();
+    });
+  });
+  workspace.querySelectorAll("[data-vs-retry-provider]").forEach((button) => {
+    button.addEventListener("click", () => submitVideoStudio(button.dataset.vsRetryProvider));
+  });
 }
 
 async function runVideoStudioPreflight() {
@@ -4253,6 +4288,7 @@ async function runVideoStudioPreflight() {
         reference_images: vs.referenceImages,
         source_video: vs.sourceVideo,
         seconds: vs.seconds,
+        profile_id: vs.profileId || undefined,
       }),
     });
     vs.note = "";
@@ -4263,8 +4299,9 @@ async function runVideoStudioPreflight() {
   }
 }
 
-async function submitVideoStudio() {
+async function submitVideoStudio(profileId) {
   const vs = readVideoStudioForm();
+  if (profileId) vs.profileId = profileId;
   if (vs.busy) return;
   vs.busy = true;
   const button = document.querySelector("#vs-generate");
@@ -4280,6 +4317,7 @@ async function submitVideoStudio() {
         seconds: vs.seconds,
         reference_images: vs.referenceImages,
         source_video: vs.sourceVideo,
+        profile_id: vs.profileId || undefined,
       }),
     });
     vs.note = result.cost_note ? `任务已排队 · ${result.cost_note}` : "任务已排队，成片会出现在作品集。";
@@ -4293,7 +4331,7 @@ async function submitVideoStudio() {
     vs.busy = false;
     const note = document.querySelector("#vs-note");
     if (note) { note.textContent = error.message; note.classList.add("is-error"); }
-    if (button) { button.disabled = false; button.textContent = "生成视频"; }
+    if (button) { button.disabled = false; button.innerHTML = '<span aria-hidden="true">▶</span>生成视频'; }
   }
 }
 

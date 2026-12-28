@@ -30,7 +30,7 @@ class BackupScheduler:
         retention: int = 7,
         clock: Callable[[], datetime] | None = None,
         disk_usage: Callable[[Path], Any] | None = None,
-        minimum_free_ratio: float = 0.02,
+        minimum_free_ratio: float = 0.01,
     ):
         self.database_path = Path(database_path)
         self.media_directory = Path(media_directory)
@@ -48,6 +48,16 @@ class BackupScheduler:
     @property
     def enabled(self) -> bool:
         return self.interval_hours > 0
+
+    def _adaptive_retention(self, free_ratio: float) -> int:
+        """磁盘吃紧时临时收紧保留份数，优先保住最新快照而不是直接放弃备份。"""
+        if free_ratio < 0.02:
+            return min(self.retention, 1)
+        if free_ratio < 0.05:
+            return min(self.retention, 2)
+        if free_ratio < 0.10:
+            return min(self.retention, 3)
+        return self.retention
 
     @property
     def is_running(self) -> bool:
@@ -168,19 +178,39 @@ class BackupScheduler:
                 state.update({"last_attempt_at": attempted_at, "last_error": str(exc)})
                 self._write_state(state)
                 raise BackupError(f"无法检查备份磁盘剩余空间：{exc}") from exc
+            # 磁盘吃紧时先清理旧备份，尽量保住最新快照；仍在安全线以下才放弃备份。
+            keep = self._adaptive_retention(free_ratio)
+            pruned_before: list[str] = []
+            if keep < len(self._list_backups()):
+                try:
+                    pruned_before = list(
+                        prune_backup_archives(
+                            self.backup_directory, keep=keep, dry_run=False
+                        ).get("removed", [])
+                    )
+                    usage = self._disk_usage(self.backup_directory)
+                    free_ratio = float(usage.free) / float(usage.total) if usage.total else 0.0
+                    keep = self._adaptive_retention(free_ratio)
+                except (BackupError, OSError, TypeError, ValueError, ZeroDivisionError):
+                    logger.exception("Emergency backup pruning failed")
             # The reported ratio is rounded for humans; keep the boundary
             # non-blocking so a machine at ~5.0% does not fail spuriously.
             if round(free_ratio, 4) < self.minimum_free_ratio:
+                pruned_note = (
+                    f"已清理 {len(pruned_before)} 个旧备份，仍"
+                    if pruned_before else "已跳过本次备份，"
+                )
                 message = (
                     f"磁盘剩余空间不足（{free_ratio:.1%}，安全阈值 "
-                    f"{self.minimum_free_ratio:.1%}），已跳过本次备份；"
-                    "请先清理旧备份或释放空间。"
+                    f"{self.minimum_free_ratio:.1%}），{pruned_note}"
+                    "请先释放空间。"
                 )
                 state = self._read_state()
                 state.update({
                     "last_attempt_at": attempted_at,
                     "last_error": message,
                     "disk_free_ratio": round(free_ratio, 4),
+                    "pruned": pruned_before,
                 })
                 self._write_state(state)
                 raise BackupError(message)
@@ -197,11 +227,11 @@ class BackupScheduler:
                 state.update({"last_attempt_at": attempted_at, "last_error": str(exc)})
                 self._write_state(state)
                 raise
-            removed: list[str] = []
+            removed: list[str] = list(pruned_before)
             try:
-                removed = list(
+                removed.extend(
                     prune_backup_archives(
-                        self.backup_directory, keep=self.retention, dry_run=False
+                        self.backup_directory, keep=keep, dry_run=False
                     ).get("removed", [])
                 )
             except BackupError:

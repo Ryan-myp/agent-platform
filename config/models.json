@@ -2,7 +2,7 @@
   "defaults": {
     "text": "agnes-text",
     "image": "agnes-image",
-    "video": "aixinghuo-grok-video-3",
+    "video": "agnes-agent-video-flash",
     "audio": "openai-audio-tts"
   },
   "models": [
@@ -246,6 +246,68 @@
       "params": {
         "timeout_seconds": 300,
         "poll_interval_seconds": 10
+      }
+    },
+    {
+      "id": "agnes-agent-video-flash",
+      "name": "Agnes Agent Video 2.5 Flash（限免）",
+      "modality": "video",
+      "adapter": "agnes_video",
+      "model_id": "agnes-video-2.5-flash",
+      "base_url": "https://api.agnes-ai.cn/v1",
+      "api_key_env": "AGENT_PLAN_API_KEY",
+      "params": {
+        "mode": "text",
+        "seconds": "5",
+        "size": "720P",
+        "aspect_ratio": "16:9",
+        "timeout_seconds": 300,
+        "unit_price_cny_per_second": 0
+      }
+    },
+    {
+      "id": "agnes-agent-video-3",
+      "name": "Agnes Agent Video 3.0 Preview（1080P）",
+      "modality": "video",
+      "adapter": "agnes_video",
+      "model_id": "agnes-video-3.0-preview",
+      "base_url": "https://api.agnes-ai.cn/v1",
+      "api_key_env": "AGENT_PLAN_API_KEY",
+      "params": {
+        "mode": "text",
+        "seconds": "5",
+        "size": "1080P",
+        "aspect_ratio": "16:9",
+        "timeout_seconds": 600,
+        "unit_price_cny_per_second": 0.58
+      }
+    },
+    {
+      "id": "agnes-agent-text",
+      "name": "Agnes Agent 3.0 Flash",
+      "modality": "text",
+      "adapter": "openai_compatible",
+      "model_id": "agnes-3.0-flash",
+      "base_url": "https://api.agnes-ai.cn/v1",
+      "api_key_env": "AGENT_PLAN_API_KEY",
+      "params": {
+        "max_tokens": 3000
+      }
+    },
+    {
+      "id": "agnes-agent-image",
+      "name": "Agnes Agent Image 2.5 Flash",
+      "modality": "image",
+      "adapter": "agnes_image",
+      "model_id": "agnes-image-2.5-flash",
+      "base_url": "https://api.agnes-ai.cn/v1",
+      "api_key_env": "AGENT_PLAN_API_KEY",
+      "params": {
+        "size": "2K",
+        "ratio": "9:16",
+        "extra_body": {
+          "response_format": "url"
+        }
       }
     }
   ]

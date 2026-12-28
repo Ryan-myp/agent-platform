@@ -190,3 +190,34 @@ def test_scheduler_skips_backup_when_disk_is_below_safety_floor(tmp_path):
     with pytest.raises(BackupError, match="磁盘剩余空间"):
         scheduler.run_once()
     assert list((tmp_path / "backups").glob("agent-platform-backup-*.zip")) == []
+
+
+def test_scheduler_prunes_old_backups_before_backing_up_on_tight_disk(tmp_path):
+    """磁盘吃紧时先清理旧备份保住最新快照，而不是直接跳过备份。"""
+    database_path = tmp_path / "agent-platform.db"
+    store = ProjectStore(database_path)
+    now = _now()
+    store.save({"id": "p1", "created_at": now, "updated_at": now, "workflow": {}})
+    media = tmp_path / "media"
+    media.mkdir()
+    backups = tmp_path / "backups"
+    backups.mkdir()
+    for name in (
+        "agent-platform-backup-20260101T120000000000Z.zip",
+        "agent-platform-backup-20260102T120000000000Z.zip",
+        "agent-platform-backup-20260103T120000000000Z.zip",
+    ):
+        (backups / name).write_bytes(b"OLD")
+
+    scheduler = BackupScheduler(
+        database_path,
+        media,
+        backups,
+        retention=7,
+        disk_usage=lambda _path: type("Disk", (), {"free": 3, "total": 100})(),
+        minimum_free_ratio=0.02,
+    )
+    result = scheduler.run_once()
+    assert Path(result["backup"]["path"]).is_file()
+    assert result["pruned"]
+    assert scheduler.status()["backup_count"] <= 2

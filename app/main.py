@@ -676,13 +676,17 @@ def create_app(
         client_host = request.client.host if request.client else ""
         if not _is_loopback(client_host):
             raise HTTPException(status_code=403, detail="供应商诊断仅允许从本机工作台查看。")
-        profile = current_settings.model_catalog.profiles.get(
-            str(current_settings.model_catalog.defaults.get("video") or "")
+        profile = next(
+            (
+                item for item in current_settings.model_catalog.profiles.values()
+                if item.adapter == "aixinghuo_grok_video"
+            ),
+            None,
         )
-        if profile is None or profile.adapter != "aixinghuo_grok_video":
+        if profile is None:
             return {
                 "available": False,
-                "message": "当前默认视频模型不是 AI 星火 Grok，跳过该诊断。",
+                "message": "未配置 AI 星火 Grok 视频模型，跳过该诊断。",
                 "generation_started": False,
                 "cost": "none",
             }
@@ -1562,6 +1566,7 @@ def create_app(
             reference_images=payload.get("reference_images") or [],
             source_video=payload.get("source_video") or "",
             seconds=payload.get("seconds", 5),
+            profile_id=payload.get("profile_id") or None,
         )
 
     @application.get("/api/video-studio/clips")
@@ -1586,6 +1591,7 @@ def create_app(
             reference_images=payload.get("reference_images") or [],
             source_video=str(payload.get("source_video") or ""),
             seconds=payload.get("seconds", 5),
+            profile_id=payload.get("profile_id") or None,
         )
 
     @application.post("/api/images/uncertain/resolve")

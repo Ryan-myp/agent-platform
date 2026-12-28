@@ -118,7 +118,12 @@ def test_preflight_text_mode_ok_with_cost(tmp_path):
     assert result["problems"] == []
     assert result["seconds"] == 5
     assert result["provider"]["configured"] is True
-    assert result["estimated_cost_cny"] and result["estimated_cost_cny"] > 0
+    assert result["estimated_cost_cny"] is not None
+    assert result["estimated_cost_cny"] >= 0
+    if result["estimated_cost_cny"] == 0:
+        assert "Credits" in result["cost_note"]
+    assert isinstance(result["alternatives"], list)
+    assert all(item["id"] != result["provider"]["id"] for item in result["alternatives"])
 
 
 def test_preflight_rejects_empty_prompt(tmp_path):
@@ -257,3 +262,72 @@ def test_api_generate_returns_job(tmp_path):
         )
         assert response.status_code == 201
         assert response.json()["status"] == "queued"
+
+
+def test_preflight_and_generate_accept_explicit_profile_id(tmp_path):
+    """允许为同一模式显式选择备选供应商，用于失败后手动切换重试。"""
+    provider = StubVideoProvider(AssetStore(tmp_path / "media"))
+    service, _ = make_service(tmp_path, provider)
+    pre = service.preflight(
+        mode="text", prompt="一台台灯缓缓旋转", seconds=5,
+        profile_id="aixinghuo-grok-video-3",
+    )
+    assert pre["can_submit"] is True
+    assert pre["provider"]["id"] == "aixinghuo-grok-video-3"
+    assert pre["estimated_cost_cny"] and pre["estimated_cost_cny"] > 0
+    assert any(item["id"] == "agnes-agent-video-flash" for item in pre["alternatives"])
+
+    job = service.generate(
+        mode="text", prompt="一台台灯缓缓旋转", seconds=5,
+        profile_id="aixinghuo-grok-video-3",
+    )
+    stored = service.list_jobs()["jobs"][0]
+    assert stored["profile_id"] == "aixinghuo-grok-video-3"
+    assert job["status"] == "queued"
+
+
+def test_api_generate_accepts_profile_id(tmp_path):
+    with make_client(tmp_path) as client:
+        response = client.post(
+            "/api/video-studio/generate",
+            json={
+                "mode": "text", "prompt": "台灯缓缓旋转", "seconds": 5,
+                "profile_id": "aixinghuo-grok-video-3",
+            },
+            headers=ORIGIN,
+        )
+        assert response.status_code == 201
+        assert client.get("/api/video-studio/jobs", headers=ORIGIN).json()["jobs"][0]["profile_id"] == "aixinghuo-grok-video-3"
+
+
+def test_describe_exposes_configured_video_providers(tmp_path):
+    provider = StubVideoProvider(AssetStore(tmp_path / "media"))
+    service, _ = make_service(tmp_path, provider)
+    described = service.describe()
+    ids = {item["id"] for item in described["providers"]}
+    assert "agnes-agent-video-flash" in ids
+    assert "aixinghuo-grok-video-3" in ids
+    text_mode = next(m for m in described["modes"] if m["id"] == "text")
+    assert text_mode["alternative_count"] >= 1
+
+
+def test_failed_submission_suggests_alternatives_without_auto_retry(tmp_path):
+    """明确失败时给出可手动切换的备选，平台绝不自动重提交付费任务。"""
+    from app.providers.media import MediaProviderError
+
+    class QueueFullProvider(StubVideoProvider):
+        def submit_video(self, *, project):
+            self.submit_calls.append(project)
+            raise MediaProviderError("视频生成队列已满，供应商暂时无法受理新任务")
+
+    provider = QueueFullProvider(AssetStore(tmp_path / "media"))
+    service, _ = make_service(tmp_path, provider)
+    service.generate(mode="text", prompt="一台台灯缓缓旋转", seconds=5)
+    drain_jobs(service, rounds=4)
+    job = service.list_jobs()["jobs"][0]
+    assert job["status"] == "failed"
+    assert "队列已满" in job["error"]
+    assert "手动切换" in job["error"]
+    assert job["suggested_alternatives"]
+    assert all(item["id"] != job["profile_id"] for item in job["suggested_alternatives"])
+    assert len(provider.submit_calls) == 1

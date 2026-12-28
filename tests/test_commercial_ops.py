@@ -137,6 +137,7 @@ def test_backup_scheduler_creates_prunes_and_reports(tmp_path: Path):
     scheduler = BackupScheduler(
         data / "db.sqlite", data / "media", data / "backups",
         interval_hours=24, retention=2, clock=lambda: clock[0],
+        disk_usage=lambda _path: type("Disk", (), {"free": 50, "total": 100})(),
     )
     assert scheduler.due()
     first = scheduler.run_once()

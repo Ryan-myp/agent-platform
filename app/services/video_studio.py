@@ -181,11 +181,35 @@ class VideoStudioService:
                         if profile and not configured
                         else ("当前没有支持该模式的模型" if not supported else "已配置，实际可用性以供应商为准")
                     ),
+                    "alternative_count": len(
+                        self._alternatives(key, profile.id if profile else None, 5)
+                    ),
                 }
             )
         default_profile = self._profile_for_mode("text")
+        providers = [
+            {
+                "id": item.id,
+                "label": item.name,
+                "modes": [key for key, spec in MODES.items() if item.adapter in spec["adapters"]],
+            }
+            for item in self._candidate_profiles("text")
+            + [
+                profile for profile in self.settings.model_catalog.profiles.values()
+                if getattr(profile, "modality", None) == "video"
+                and self.settings.profile_is_configured(profile)
+                and profile.adapter not in MODES["text"]["adapters"]
+            ]
+        ]
+        seen: set[str] = set()
+        unique_providers = []
+        for item in providers:
+            if item["id"] not in seen:
+                seen.add(item["id"])
+                unique_providers.append(item)
         return {
             "modes": modes,
+            "providers": unique_providers,
             "aspect_ratios": list(ASPECT_RATIOS),
             "resolutions": list(RESOLUTIONS),
             "durations": list(DURATIONS),
@@ -195,6 +219,42 @@ class VideoStudioService:
             "default_provider_id": default_profile.id if default_profile else None,
         }
 
+    def _candidate_profiles(self, mode: str) -> list[Any]:
+        """按优先级返回该模式所有已配置密钥的候选供应商。"""
+        spec = MODES.get(mode)
+        if spec is None or not spec["adapters"]:
+            return []
+        catalog = self.settings.model_catalog
+        profiles = catalog.profiles if hasattr(catalog, "profiles") else {}
+        candidates = [
+            profile for profile in profiles.values()
+            if getattr(profile, "modality", None) == "video"
+            and profile.adapter in spec["adapters"]
+            and self.settings.profile_is_configured(profile)
+        ]
+        default_id = (catalog.defaults or {}).get("video")
+        if default_id:
+            candidates.sort(key=lambda profile: 0 if profile.id == default_id else 1)
+        return candidates
+
+    def _estimate_cost(self, profile: Any, duration: int) -> float | None:
+        unit_price = (getattr(profile, "params", {}) or {}).get("unit_price_cny_per_second")
+        try:
+            return round(float(unit_price) * duration, 2) if unit_price is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    def _alternatives(self, mode: str, current_id: str | None, duration: int) -> list[dict[str, Any]]:
+        return [
+            {
+                "id": profile.id,
+                "label": profile.name,
+                "estimated_cost_cny": self._estimate_cost(profile, duration),
+            }
+            for profile in self._candidate_profiles(mode)
+            if profile.id != current_id
+        ]
+
     def preflight(
         self,
         *,
@@ -203,6 +263,7 @@ class VideoStudioService:
         reference_images: list[str] | None = None,
         source_video: str | None = None,
         seconds: int = 5,
+        profile_id: str | None = None,
     ) -> dict[str, Any]:
         """只读预检：不提交任何付费任务。返回能否生成、缺什么、预计成本。"""
         spec = MODES.get(mode)
@@ -240,18 +301,19 @@ class VideoStudioService:
                 problems.append("素材必须是本机媒体库里的文件（/media/...）")
                 break
 
-        profile = self._profile_for_mode(mode)
+        profile = self._resolve_profile(mode, profile_id)
         configured = bool(profile) and self.settings.profile_is_configured(profile)
         if not spec["adapters"] or profile is None:
             problems.append("当前没有能真实驱动该模式的模型，暂不可生成")
         elif not configured:
             problems.append(f"{profile.name} 未配置密钥，请先在模型配置中填写")
 
-        unit_price = (getattr(profile, "params", {}) or {}).get("unit_price_cny_per_second")
-        try:
-            cost = round(float(unit_price) * duration, 2) if unit_price else None
-        except (TypeError, ValueError):
-            cost = None
+        cost = self._estimate_cost(profile, duration) if profile else None
+        cost_note = "参考价，以供应商账单为准"
+        if cost == 0:
+            cost_note = "限免或套餐 Credits 抵扣，以控制台账单为准"
+        elif cost is None:
+            cost_note = "该模型暂无参考单价"
 
         return {
             "mode": mode,
@@ -265,8 +327,9 @@ class VideoStudioService:
                 "label": profile.name if profile else None,
                 "configured": configured,
             },
+            "alternatives": self._alternatives(mode, profile.id if profile else None, duration),
             "estimated_cost_cny": cost,
-            "cost_note": "参考价，以供应商账单为准" if cost is not None else "该模型暂无参考单价",
+            "cost_note": cost_note,
         }
 
     # ---------- 生成 ----------
@@ -281,10 +344,11 @@ class VideoStudioService:
         reference_images: list[str] | None = None,
         source_video: str | None = None,
         seconds: int = 5,
+        profile_id: str | None = None,
     ) -> dict[str, Any]:
         preflight = self.preflight(
             mode=mode, prompt=prompt, reference_images=reference_images,
-            source_video=source_video, seconds=seconds,
+            source_video=source_video, seconds=seconds, profile_id=profile_id,
         )
         if not preflight["can_submit"]:
             raise VideoStudioError("；".join(preflight["problems"]), 409)
@@ -478,7 +542,20 @@ class VideoStudioService:
             )
             return
         except (MediaProviderError, VideoStudioError) as exc:
-            self._finish_job(job["id"], "failed", error=str(exc))
+            request = job.get("request") or {}
+            brief = request.get("brief") or {}
+            alternatives = self._alternatives(
+                str(job.get("mode") or ""),
+                job.get("profile_id"),
+                int(brief.get("duration_seconds") or 5),
+            )
+            message = str(exc)
+            if alternatives:
+                message += "；可手动切换备选供应商重试（平台不会自动重复提交）。"
+            self._finish_job(
+                job["id"], "failed", error=message,
+                suggested_alternatives=alternatives,
+            )
             return
         except Exception as exc:  # noqa: BLE001
             self._finish_job(
@@ -603,7 +680,8 @@ class VideoStudioService:
         self._record_usage(job, "succeeded")
 
     def _finish_job(self, job_id: str, status: str, *, error: str,
-                    poll_count: int | None = None) -> None:
+                    poll_count: int | None = None,
+                    suggested_alternatives: list[dict[str, Any]] | None = None) -> None:
         with self._lock:
             state = self._load()
             for item in state["jobs"]:
@@ -614,6 +692,8 @@ class VideoStudioService:
                     })
                     if poll_count is not None:
                         item["poll_count"] = poll_count
+                    if suggested_alternatives is not None:
+                        item["suggested_alternatives"] = suggested_alternatives[:4]
                     break
             self._save(state)
         self._record_usage_by_id(job_id, status, error)
@@ -676,6 +756,21 @@ class VideoStudioService:
         )
 
     # ---------- 内部 ----------
+
+    def _resolve_profile(self, mode: str, profile_id: str | None):
+        spec = MODES.get(mode)
+        if spec is None or not spec["adapters"]:
+            return None
+        if profile_id:
+            profile = self.settings.model_catalog.profiles.get(str(profile_id))
+            if (
+                profile is not None
+                and getattr(profile, "modality", None) == "video"
+                and profile.adapter in spec["adapters"]
+            ):
+                return profile
+            raise VideoStudioError("指定的视频供应商不支持当前模式。", 409)
+        return self._profile_for_mode(mode)
 
     def _profile_for_mode(self, mode: str):
         spec = MODES.get(mode)

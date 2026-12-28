@@ -2143,6 +2143,15 @@ h1, h2, p { margin-top: 0; }
   padding: 10px 11px; border: 1px solid #cddcd6; border-radius: 9px;
   background: #fff; color: var(--ink); font: inherit; font-size: 13px;
 }
+.vs-provider-select {
+  display: grid; grid-template-columns: auto 1fr; align-items: center; gap: 12px;
+  margin-top: 12px; padding-top: 12px; border-top: 1px dashed #d4e3dd;
+  font-size: 12px; color: var(--ink-soft); font-weight: 600;
+}
+.vs-provider-select select {
+  padding: 9px 11px; border: 1px solid #cddcd6; border-radius: 9px;
+  background: #fff; color: var(--ink); font: inherit; font-size: 13px; font-weight: 500;
+}
 
 /* 灵感示例 */
 .vs-examples {
@@ -2175,6 +2184,19 @@ h1, h2, p { margin-top: 0; }
 }
 .vs-preflight strong { font-size: 13px; }
 .vs-preflight.is-error { background: #fbeeec; border-color: #e0c3bc; color: #8d3a2f; }
+.vs-alt-row, .vs-retry-row { display: flex; flex-wrap: wrap; align-items: center; gap: 7px; margin-top: 8px; }
+.vs-alt-row > span { font-size: 11px; color: var(--muted); }
+.vs-alt-btn {
+  padding: 5px 9px; border: 1px solid #b9dfd1; border-radius: 7px;
+  background: #fff; color: #1c4c40; font: inherit; font-size: 11px; cursor: pointer;
+  transition: border-color .15s ease, background .15s ease;
+}
+.vs-alt-btn:hover { border-color: var(--accent-dark); background: #e9f6f1; }
+.vs-retry-row {
+  padding: 11px 13px; border: 1px solid #e6c9c2; border-radius: 10px;
+  background: #fdf3f1; color: #8d3a2f;
+}
+.vs-retry-row p { margin: 0; font-size: 11px; line-height: 1.5; }
 .vs-job {
   display: flex; align-items: center; gap: 11px; padding: 12px 14px;
   border: 1px solid #b9dfd1; border-radius: 10px; background: #f0f9f5;
